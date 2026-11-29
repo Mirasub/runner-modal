@@ -100,8 +100,10 @@ single-use JIT config and no GitHub token.
 Launcher-managed jobs use Modal's native Function queue with
 `max_containers=max_concurrent` as a hard cap. This does not constrain direct
 `Job.create`; `has_capacity` remains soft reporting only, and capacity does not
-cause HTTP 503. Cancellation cancels the launcher FunctionCall and terminates
-the associated Sandbox. The JIT config appears in the runner process argv, and
+cause HTTP 503. Before minting JIT, the launcher checks bounded repository demand
+for matching queued jobs, not the triggering job ID. Cancellation events return
+204 without affecting calls or Sandboxes. An unassigned runner can stay idle
+until the Sandbox timeout. The JIT config appears in the runner process argv, and
 an infrastructure hard crash can escape cleanup. GitHub queues jobs for up to
 24 hours and does not automatically redeliver them after that. First consumer
 Mirasub (`Netspot_Services`) defaults to `max_concurrent=2`, `cpu=2`,

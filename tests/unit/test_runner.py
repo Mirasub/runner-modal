@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, call, patch
 
+import httpx
 import pytest
 
 import runner_modal
@@ -258,7 +259,7 @@ def test_runner_create_publishes_job_image_and_separates_function_secrets() -> N
 
 
 @pytest.mark.parametrize("queued", [False, True])
-def test_launch_skips_stale_jobs_and_terminates_after_wait_failure(
+def test_launch_checks_pool_demand_even_when_triggering_job_completed(
     monkeypatch: pytest.MonkeyPatch, queued: bool
 ) -> None:
     from runner_modal.runner import launch
@@ -272,23 +273,41 @@ def test_launch_skips_stale_jobs_and_terminates_after_wait_failure(
     job.wait.side_effect = RuntimeError("wait failed")
     with (
         patch.object(Runner, "from_name", return_value=runner),
-        patch("runner_modal.webhook.DeliveryStore.is_cancelled", return_value=False),
-        patch("runner_modal.webhook.modal.Dict.from_name"),
-        patch.object(JobSpec, "is_queued", return_value=queued) as status,
+        patch(
+            "runner_modal.entrypoint.httpx.get",
+            side_effect=lambda url, **kwargs: httpx.Response(
+                200,
+                request=httpx.Request("GET", url),
+                json=(
+                    {"workflow_runs": [{"id": 1}]}
+                    if url.endswith("/runs")
+                    else {
+                        "status": "completed",
+                        "jobs": [
+                            {"id": 123, "status": "completed", "labels": POOL},
+                            {
+                                "id": 456,
+                                "status": "queued",
+                                "labels": [*POOL, "extra"] if queued else ["other"],
+                            },
+                        ],
+                    }
+                ),
+            ),
+        ),
         patch.object(JobSpec, "mint_jitconfig", return_value="jit") as mint,
         patch.object(Runner.Job, "create", return_value=job) as create,
     ):
         if queued:
             with pytest.raises(RuntimeError, match="wait failed"):
-                launch(spec, 123)
+                launch(spec)
             assert create.call_args.kwargs["jit_config"] == "jit"
             job.wait.assert_called_once_with()
             job.terminate.assert_called_once_with()
         else:
-            launch(spec, 123)
+            launch(spec)
             mint.assert_not_called()
             create.assert_not_called()
-    status.assert_called_once_with(token="test-token", job_id=123)
 
 
 def test_runner_create_rejects_empty_labels_and_repositories() -> None:

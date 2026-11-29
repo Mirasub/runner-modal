@@ -115,8 +115,12 @@ GitHub workflow_job
 Launcher-managed jobs use the native Function queue with
 `max_containers=max_concurrent` as a hard cap. It does not limit direct
 `Job.create`, and `has_capacity` is only soft reporting. Capacity does not
-produce HTTP 503. Cancellation cancels the launcher FunctionCall and terminates
-the associated Sandbox. The runner receives JIT config in argv, and an
+produce HTTP 503. Before minting JIT, the launcher does a bounded scan for any
+matching queued job in the repository, including jobs in in-progress runs.
+Cancellation events return HTTP 204 without stopping launches or Sandboxes:
+GitHub handles cancellation of the assigned job. A runner can still lose the
+assignment race and sit idle until its Sandbox times out.
+The runner receives JIT config in argv, and an
 infrastructure hard crash can escape cleanup. GitHub may queue a job for up to
 24 hours; GitHub does not automatically redeliver it afterward.
 

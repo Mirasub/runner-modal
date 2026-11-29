@@ -37,10 +37,29 @@ class JitResponse(BaseModel):
     encoded_jit_config: str
 
 
-class JobStatus(BaseModel):
+class WorkflowRun(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+
+
+class WorkflowRuns(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    workflow_runs: list[WorkflowRun]
+
+
+class WorkflowJob(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     status: str
+    labels: list[str]
+
+
+class WorkflowJobs(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    jobs: list[WorkflowJob]
 
 
 retry_github = retry(
@@ -133,19 +152,54 @@ class JobSpec(BaseModel):
             "User-Agent": "runner-modal",
         }
 
-    @retry_github
-    def is_queued(self, *, token: str, job_id: int) -> bool:
+    def has_queued_job(self, *, token: str) -> bool:
+        """Check bounded repository demand, not the triggering job's status."""
         if not token:
-            raise AuthError("token is required to check job status")
-        resp = httpx.get(
-            f"{self.actions_url()}/jobs/{job_id}",
-            headers=self.headers(token),
-            timeout=30.0,
-        )
+            raise AuthError("token is required to check queued jobs")
+        actions = self.actions_url()
+        headers = self.headers(token)
+        labels = {label.casefold() for label in self.labels}
+        seen_runs: set[int] = set()
+        for status in ("queued", "in_progress"):
+            for page in range(1, 3):
+                resp = self.get_page(
+                    f"{actions}/runs",
+                    headers,
+                    {"status": status, "per_page": 10, "page": page},
+                )
+                for run in WorkflowRuns.model_validate(resp.json()).workflow_runs:
+                    if run.id in seen_runs:
+                        continue
+                    seen_runs.add(run.id)
+                    for job_page in range(1, 3):
+                        jobs = self.get_page(
+                            f"{actions}/runs/{run.id}/jobs",
+                            headers,
+                            {"filter": "latest", "per_page": 100, "page": job_page},
+                        )
+                        if any(
+                            job.status == "queued"
+                            and labels.issubset(
+                                label.casefold() for label in job.labels
+                            )
+                            for job in WorkflowJobs.model_validate(jobs.json()).jobs
+                        ):
+                            return True
+                        if "next" not in jobs.links:
+                            break
+                if "next" not in resp.links:
+                    break
+        return False
+
+    @staticmethod
+    @retry_github
+    def get_page(
+        url: str, headers: dict[str, str], params: dict[str, str | int]
+    ) -> httpx.Response:
+        resp = httpx.get(url, headers=headers, params=params, timeout=30.0)
         if resp.status_code in (401, 403):
-            raise AuthError(f"get workflow job: HTTP {resp.status_code}")
-        resp.raise_for_status()
-        return JobStatus.model_validate(resp.json()).status == "queued"
+            raise AuthError(f"list workflow runs or jobs: HTTP {resp.status_code}")
+        return resp.raise_for_status()
 
     @retry_github
     def post_jitconfig(

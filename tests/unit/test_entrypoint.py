@@ -89,18 +89,28 @@ def test_mint_returns_encoded_jit_from_github() -> None:
         assert post.call_args.kwargs["json"]["labels"] == ["modal"]
 
 
-def test_completed_job_is_not_queued() -> None:
+def test_in_progress_run_can_have_queued_jobs() -> None:
     spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
+    request = httpx.Request("GET", "https://api.github.com")
     with patch(
         "runner_modal.entrypoint.httpx.get",
-        return_value=httpx.Response(
-            200,
-            json={"status": "completed"},
-            request=httpx.Request("GET", "https://api.github.com"),
-        ),
+        side_effect=[
+            httpx.Response(200, json={"workflow_runs": []}, request=request),
+            httpx.Response(200, json={"workflow_runs": [{"id": 7}]}, request=request),
+            httpx.Response(
+                200,
+                json={"jobs": [{"status": "queued", "labels": ["M"]}]},
+                request=request,
+            ),
+        ],
     ) as get:
-        assert not spec.is_queued(token="tok", job_id=123)
-    assert get.call_args.args[0] == "https://api.github.com/repos/a/b/actions/jobs/123"
+        assert spec.has_queued_job(token="tok")
+    assert get.call_args_list[0].kwargs["params"]["status"] == "queued"
+    assert get.call_args_list[1].kwargs["params"]["status"] == "in_progress"
+    assert (
+        get.call_args.args[0] == "https://api.github.com/repos/a/b/actions/runs/7/jobs"
+    )
+    assert get.call_args.kwargs["params"]["filter"] == "latest"
 
 
 @pytest.mark.parametrize("code", [401, 403])
@@ -114,7 +124,7 @@ def test_github_auth_failures_are_not_retried(method: str, code: int) -> None:
         pytest.raises(AuthError, match=str(code)),
     ):
         if method == "get":
-            spec.is_queued(token="tok", job_id=123)
+            spec.has_queued_job(token="tok")
         else:
             spec.mint_jitconfig(token="tok")
     request.assert_called_once()
@@ -122,17 +132,27 @@ def test_github_auth_failures_are_not_retried(method: str, code: int) -> None:
 
 def test_status_retries_transport_and_server_failures() -> None:
     spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
-    request = httpx.Request("GET", "https://api.github.com/repos/a/b/actions/jobs/123")
+    request = httpx.Request("GET", "https://api.github.com/repos/a/b/actions/runs")
     with (
-        patch.object(JobSpec.is_queued.retry, "sleep"),
+        patch.object(JobSpec.get_page.retry, "sleep"),
         patch(
             "runner_modal.entrypoint.httpx.get",
             side_effect=[
+                httpx.Response(
+                    200, json={"workflow_runs": [{"id": 7}]}, request=request
+                ),
                 httpx.ReadTimeout("transient"),
                 httpx.Response(503, request=request),
-                httpx.Response(200, json={"status": "queued"}, request=request),
+                httpx.Response(
+                    200,
+                    json={"jobs": [{"status": "queued", "labels": ["m"]}]},
+                    request=request,
+                ),
             ],
         ) as get,
     ):
-        assert spec.is_queued(token="tok", job_id=123)
-    assert get.call_count == 3
+        assert spec.has_queued_job(token="tok")
+    assert get.call_count == 4
+    assert [call.args[0] for call in get.call_args_list[1:]] == [
+        "https://api.github.com/repos/a/b/actions/runs/7/jobs"
+    ] * 3

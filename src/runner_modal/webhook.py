@@ -222,18 +222,6 @@ class DeliveryStore:
         record = DeliveryRecord(status="done", ts=time.time(), object_id=object_id)
         self.store[delivery_id] = record.model_dump(mode="json")
 
-    def link_job(self, repository: str, job_id: int, delivery_id: str) -> None:
-        self.store[f"delivery:{repository.casefold()}:{job_id}"] = delivery_id
-
-    def cancel_job(self, repository: str, job_id: int) -> str | None:
-        self.store[f"cancelled:{repository.casefold()}:{job_id}"] = True
-        delivery_id = self.store.get(f"delivery:{repository.casefold()}:{job_id}")
-        record = self.get(delivery_id) if delivery_id else None
-        return record.object_id if record else None
-
-    def is_cancelled(self, repository: str, job_id: int) -> bool:
-        return bool(self.store.get(f"cancelled:{repository.casefold()}:{job_id}"))
-
     def release(self, delivery_id: str) -> None:
         """Delete claim only while pending and still unbound."""
         record = self.get(delivery_id)
@@ -343,26 +331,6 @@ class WebhookApp:
             return self.ignore(reason)
 
         if event.action == "cancelled":
-            runner.hydrate()
-            app_name = runner.meta.app_name
-            call_id = self.deliveries.cancel_job(event.repo, event.job_id)
-            try:
-                if call_id:
-                    with contextlib.suppress(modal.exception.NotFoundError):
-                        modal.FunctionCall.from_id(
-                            call_id, client=runner.client
-                        ).cancel()
-            finally:
-                if app_name:
-                    with contextlib.suppress(
-                        LookupError, modal.exception.NotFoundError
-                    ):
-                        Runner.Job.from_name(
-                            app_name,
-                            f"job-{event.job_id}",
-                            environment_name=runner.environment_name,
-                            client=runner.client,
-                        ).terminate()
             log.info(
                 "webhook cancelled runner=%s delivery=%s job_id=%s",
                 self.runner_name,
@@ -395,9 +363,6 @@ class WebhookApp:
         job_name = f"job-{event.job_id}"
         try:
             runner.hydrate()
-            if self.deliveries.is_cancelled(event.repo, event.job_id):
-                self.deliveries.release(event.delivery_id)
-                return self.ignore("cancelled")
             if not runner.meta.app_name:
                 raise LookupError(f"Runner {runner.name!r} is not deployed")
             spec = JobSpec(
@@ -413,7 +378,6 @@ class WebhookApp:
                 environment_name=runner.environment_name,
                 client=runner.client,
             )
-            self.deliveries.link_job(event.repo, event.job_id, event.delivery_id)
             launcher.hydrate()
             self.deliveries.start_spawn(event.delivery_id)
         except Exception:
@@ -421,11 +385,9 @@ class WebhookApp:
             raise
 
         # An RPC failure can leave submission ambiguous; keep the claim fenced.
-        call = launcher.spawn(spec, event.job_id)
+        call = launcher.spawn(spec)
         try:
             self.deliveries.bind(event.delivery_id, call.object_id)
-            if self.deliveries.is_cancelled(event.repo, event.job_id):
-                call.cancel()
         except Exception:
             log.exception(
                 "webhook bind_failed runner=%s delivery=%s",

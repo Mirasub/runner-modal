@@ -33,7 +33,10 @@ is a hard cap for launcher-managed jobs only. Direct `Job.create` bypasses it;
 `has_capacity` is only soft reporting.
 
 Webhook/launcher logs: `modal app logs <app-name>`. JIT / boot: Sandbox logs.
-Cancellation cancels the launcher FunctionCall and terminates its Sandbox.
+Cancellation returns HTTP 204 without stopping a launcher or Sandbox; GitHub
+handles the assigned job. The launcher checks a bounded set of queued and
+in-progress repository runs for matching queued jobs before minting JIT. A runner
+that loses the assignment race can stay idle until its Sandbox timeout.
 JIT config is passed by stdin but visible in runner argv; infrastructure hard
 crashes can escape cleanup. GitHub jobs may queue up to 24 hours and are not
 automatically redelivered after expiry. First consumer Mirasub

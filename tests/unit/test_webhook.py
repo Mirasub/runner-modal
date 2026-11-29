@@ -209,7 +209,6 @@ def test_queued_spawns_once_and_binds_function_call_id_without_capacity_gate() -
             and record.status == "done"
             and record.object_id == "fc-42"
         )
-        assert app.deliveries.store.get(f"delivery:{REPO}:{42}") == "d-queued"
         duplicate = TestClient(app.fastapi).post(
             "/github", content=body, headers=headers
         )
@@ -218,7 +217,7 @@ def test_queued_spawns_once_and_binds_function_call_id_without_capacity_gate() -
         launcher.spawn.assert_called_once()
 
 
-def test_cancelled_event_cancels_queued_call_and_terminates_job() -> None:
+def test_cancelled_event_has_no_launch_or_sandbox_side_effects() -> None:
     app = make_app()
     runner = make_runner()
     call = MagicMock(object_id="fc-42")
@@ -245,11 +244,12 @@ def test_cancelled_event_cancels_queued_call_and_terminates_job() -> None:
         response = client.post("/github", content=cancel_body, headers=cancel_headers)
         assert response.status_code == 204
         assert response.headers["X-Runner-Modal-Outcome"] == "cancelled"
-        from_id.assert_called_once_with("fc-42", client=runner.client)
-        call.cancel.assert_called_once()
-        from_job.assert_called_once()
-        sandbox.terminate.assert_called_once()
-        assert app.deliveries.store.get(f"cancelled:{REPO}:{42}") is True
+        from_id.assert_not_called()
+        call.cancel.assert_not_called()
+        from_job.assert_not_called()
+        sandbox.terminate.assert_not_called()
+        launcher.spawn.assert_called_once()
+        assert app.deliveries.store.get(f"cancelled:{REPO}:{42}") is None
 
 
 def test_in_flight_delivery_returns_503_without_spawn() -> None:

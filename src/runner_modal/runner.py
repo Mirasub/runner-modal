@@ -856,20 +856,13 @@ class Runner:
         )
 
 
-def launch(spec: JobSpec, job_id: int) -> None:
-    """Hold one Modal Function slot for the lifetime of a webhook job."""
-    from runner_modal.webhook import DeliveryStore
-
+def launch(spec: JobSpec) -> None:
+    """Hold one Modal Function slot for the lifetime of a webhook Sandbox."""
     runner = Runner.from_name(os.environ["RUNNER_MODAL_NAME"])
-    deliveries = DeliveryStore(runner.name)
     token = os.environ["GITHUB_TOKEN"]
-    if deliveries.is_cancelled(spec.repository, job_id) or not spec.is_queued(
-        token=token, job_id=job_id
-    ):
+    if not spec.has_queued_job(token=token):
         return
     jit_config = spec.mint_jitconfig(token=token)
-    if deliveries.is_cancelled(spec.repository, job_id):
-        return
     job = Runner.Job.create(
         runner,
         app=runner.job_app(),
@@ -880,9 +873,8 @@ def launch(spec: JobSpec, job_id: int) -> None:
     )
     finished = False
     try:
-        if not deliveries.is_cancelled(spec.repository, job_id):
-            job.wait()
-            finished = True
+        job.wait()
+        finished = True
     finally:
         if not finished:
             job.terminate()

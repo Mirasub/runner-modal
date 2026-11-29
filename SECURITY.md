@@ -42,16 +42,19 @@ single-use `jit_config` via stdin and requires no GitHub token.
 
 The launcher Function's native `max_containers=max_concurrent` limits
 launcher-managed jobs; direct `Job.create` is not subject to that cap.
-`has_capacity` is a soft list-based report only and is not a reservation. On
-cancellation, the webhook cancels the launcher FunctionCall and terminates its
-associated Sandbox. An infrastructure hard crash can escape cleanup.
+`has_capacity` is a soft list-based report only and is not a reservation.
+The launcher checks for matching queued jobs across a bounded set of repository
+runs before minting JIT. Cancellation is handled by GitHub; the webhook does not
+cancel a launcher or terminate a Sandbox by triggering job ID. A runner that
+gets no assignment can remain idle until its Sandbox timeout. An infrastructure
+hard crash can escape cleanup.
 
 JIT config is sent to the runner via stdin, but the runner process receives it
 in argv (`--jitconfig`); treat process-level argv/log access as sensitive.
 
 ## Delivery bind
 
-The webhook claims the delivery before launching and returns HTTP 202 with the launcher FunctionCall ID. Launcher-side creation associates the call and Sandbox with the delivery for cancellation. Claims are not a guarantee of GitHub redelivery: queued jobs can expire after 24 hours, and GitHub does not automatically redeliver them. Redeploying `Runner.create` overwrites Runner meta (last deploy wins).
+The webhook claims the delivery before launching and returns HTTP 202 with the launcher FunctionCall ID. Claims are not a guarantee of GitHub redelivery: queued jobs can expire after 24 hours, and GitHub does not automatically redeliver them. Redeploying `Runner.create` overwrites Runner meta (last deploy wins).
 
 ## Fork PRs and untrusted workflows
 

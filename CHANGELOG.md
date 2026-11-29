@@ -33,7 +33,7 @@
 ### Changed
 
 - Fork launcher model: webhook validates HMAC/admission, claims delivery, and starts a launcher Function call (HTTP 202 with FunctionCall ID). The native queue's `max_containers=max_concurrent` is a hard cap for launcher-managed jobs only; direct `Job.create` bypasses it. `has_capacity` is soft reporting, and capacity does not return 503.
-- Launcher mints JIT config and passes it to `Job.create` through stdin. Cancellation cancels the FunctionCall and terminates its Sandbox; JIT is visible in runner argv, and infrastructure hard crashes can escape cleanup. GitHub queues self-hosted jobs for up to 24 hours and does not automatically redeliver failed webhooks.
+- Launcher mints JIT config and passes it to `Job.create` through stdin. The launcher checks bounded repository demand for matching queued jobs before minting JIT. Cancellation returns HTTP 204 without stopping any launch or Sandbox. An unassigned runner can idle until the Sandbox timeout. JIT is visible in runner argv, and infrastructure hard crashes can escape cleanup. GitHub queues self-hosted jobs for up to 24 hours and does not automatically redeliver failed webhooks.
 - First consumer Mirasub (`Netspot_Services`) defaults to `max_concurrent=2`, `cpu=2`, `memory=4096`, CPU only.
 - Stale delivery reclaim overwrites in place (no delete-then-put).
 - Maintainer CI App lives at `scripts/ci_app.py` (not under `examples/`).

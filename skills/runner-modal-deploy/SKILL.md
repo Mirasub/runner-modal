@@ -51,8 +51,9 @@ the GitHub webhook. JIT runner rows exist only while a Job runs.
 
 Direct `Runner.Job.create` accepts a single-use `jit_config` via stdin and
 needs no GitHub token. Launcher-managed jobs mint JIT with their token and
-pass it via stdin. Cancellation cancels the launcher FunctionCall and
-terminates the associated Sandbox. JIT appears in runner argv; infrastructure
+pass it via stdin after a bounded check for matching queued jobs in the
+repository. Cancellation returns HTTP 204 without stopping launches or Sandboxes.
+An unassigned runner can idle until its Sandbox timeout. JIT appears in runner argv; infrastructure
 hard crashes can escape cleanup. GitHub queues jobs for up to 24 hours and
 does not automatically redeliver after expiry.
 
