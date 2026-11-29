@@ -1,0 +1,19 @@
+deploy/netspot.py
+  s_0ae2ef06103a2d::t_e5ccbf9d53d21d 1-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "16b1175ad89e4f5cb1fe5e6cdd537523935298fb",
+  "prompts": {},
+  "sessions": {
+    "s_0ae2ef06103a2d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22877-b8a6-7375-a5af-75b3997858ee",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
