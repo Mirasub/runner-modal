@@ -1,0 +1,43 @@
+AGENTS.md
+  s_ec18c8347cd956::t_04b428511c8c48 103-106
+CHANGELOG.md
+  s_ec18c8347cd956::t_e475c5728d6ddf 36
+src/runner_modal/entrypoint.py
+  s_ec18c8347cd956::t_06a9eea4f4b891 40-52,56-62,155-156,158-199,201-202
+src/runner_modal/runner.py
+  s_ec18c8347cd956::t_c029c3ea499ced 859-860,863,876-877
+tests/unit/test_webhook.py
+  s_ec18c8347cd956::t_2c95a1c2fb0edb 220,247-252
+skills/runner-modal-troubleshoot/SKILL.md
+  s_ec18c8347cd956::t_638ffd2234e020 36-39
+tests/unit/test_entrypoint.py
+  s_ec18c8347cd956::t_9d9b51b451d34b 92,94,97-105,107-113,127,135,137,141-143,146-148
+  s_ec18c8347cd956::t_72059c5d9e2193 149-150,154-158
+README.md
+  s_ec18c8347cd956::t_8326d794694e9c 118-123
+src/runner_modal/webhook.py
+  s_ec18c8347cd956::t_3c12078a38eddc 388
+tests/unit/test_runner.py
+  s_ec18c8347cd956::t_245458964de626 303,308
+  s_ec18c8347cd956::t_de697594de7dd4 7,262,276-297
+skills/runner-modal-deploy/SKILL.md
+  s_ec18c8347cd956::t_b2d994072bd8fc 54-56
+SECURITY.md
+  s_ec18c8347cd956::t_fe88063b939141 45-50,57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5182716554c81ff40de535b5f0184c3d2126e49a",
+  "prompts": {},
+  "sessions": {
+    "s_ec18c8347cd956": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a229ad-9b82-7648-b3b2-c259896e6c15",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
