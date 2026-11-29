@@ -10,21 +10,22 @@ Run from repo root:
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 import uuid
-from contextlib import contextmanager
 from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
 import modal
 
 from runner_modal import Runner
+from runner_modal.entrypoint import JobSpec
 
 app = modal.App("runner-modal-profile")
 
 POOL = "profile"
 APP_NAME = "runner-modal-profile"
-SECRET_NAME = "github-runner"
 REPO = "modal-projects/runner-modal"
 
 
@@ -43,7 +44,6 @@ def main(
     with_online: bool = False,
 ) -> None:
     parent = modal.App.lookup(APP_NAME, create_if_missing=True)
-    gh = modal.Secret.from_name(SECRET_NAME, required_keys=["GITHUB_TOKEN"])
 
     with lap("Runner.objects.create(allow_existing)"):
         Runner.objects.create(
@@ -117,13 +117,22 @@ def main(
         runner_reg_name = f"profile-{int(time.time())}"
         job_name = f"prof-job-{int(time.time())}"
 
-        with lap("Job.create (named image + in-job JIT)"):
+        token = (
+            os.environ.get("GITHUB_TOKEN")
+            or subprocess.check_output(["gh", "auth", "token"], text=True).strip()
+        )
+        with lap("Mint JIT on the client"):
+            jit_config = JobSpec(
+                repository=repository, labels=labels, runner_name=runner_reg_name
+            ).mint_jitconfig(token=token)
+
+        with lap("Job.create (named image + stdin JIT)"):
             job = Runner.Job.create(
                 runner,
                 app=parent,
                 repository=repository,
                 labels=labels,
-                github_secret=gh,
+                jit_config=jit_config,
                 name=job_name,
                 runner_name=runner_reg_name,
                 region="us-east",
@@ -133,13 +142,6 @@ def main(
         print(f"         id  {job.object_id}")
 
         if with_online:
-            token = os.environ.get("GITHUB_TOKEN")
-            if not token:
-                import subprocess
-
-                token = subprocess.check_output(
-                    ["gh", "auth", "token"], text=True
-                ).strip()
             headers = {
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {token}",

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from io import StringIO
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from runner_modal.entrypoint import ACTIONS_RUNNER, JOB_SPEC_ENV, JobSpec
@@ -28,22 +30,23 @@ def test_main_requires_job_spec_env(monkeypatch: pytest.MonkeyPatch) -> None:
         JobSpec.main()
 
 
-def test_main_requires_github_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_rejects_empty_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
     monkeypatch.setenv(JOB_SPEC_ENV, spec.model_dump_json())
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    with pytest.raises(AuthError, match="GITHUB_TOKEN"):
+    monkeypatch.setattr("sys.stdin", StringIO(""))
+    with pytest.raises(RuntimeError, match="JIT config is required"):
         JobSpec.main()
 
 
-def test_start_execs_actions_runner_with_jit() -> None:
+def test_main_execs_with_stdin_jit_without_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     spec = JobSpec(repository="a/b", labels=["modal"], runner_name="r1")
-    with (
-        patch.object(JobSpec, "mint_jitconfig", return_value="JIT") as mint,
-        patch("runner_modal.entrypoint.os.execv") as execv,
-    ):
-        spec.start(token="t")
-        mint.assert_called_once_with(token="t")
+    monkeypatch.setenv(JOB_SPEC_ENV, spec.model_dump_json())
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr("sys.stdin", StringIO("JIT"))
+    with patch("runner_modal.entrypoint.os.execv") as execv:
+        JobSpec.main()
         execv.assert_called_once_with(
             ACTIONS_RUNNER, [ACTIONS_RUNNER, "--jitconfig", "JIT"]
         )
@@ -55,10 +58,9 @@ def test_start_boots_docker_when_vm_runtime_requested() -> None:
     )
     with (
         patch.object(JobSpec, "boot_docker") as boot,
-        patch.object(JobSpec, "mint_jitconfig", return_value="JIT"),
         patch("runner_modal.entrypoint.os.execv"),
     ):
-        spec.start(token="t")
+        spec.start(jit_config="JIT")
         boot.assert_called_once()
 
 
@@ -87,12 +89,50 @@ def test_mint_returns_encoded_jit_from_github() -> None:
         assert post.call_args.kwargs["json"]["labels"] == ["modal"]
 
 
-def test_mint_maps_401_to_auth_error() -> None:
+def test_completed_job_is_not_queued() -> None:
     spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
-    resp = MagicMock()
-    resp.status_code = 401
+    with patch(
+        "runner_modal.entrypoint.httpx.get",
+        return_value=httpx.Response(
+            200,
+            json={"status": "completed"},
+            request=httpx.Request("GET", "https://api.github.com"),
+        ),
+    ) as get:
+        assert not spec.is_queued(token="tok", job_id=123)
+    assert get.call_args.args[0] == "https://api.github.com/repos/a/b/actions/jobs/123"
+
+
+@pytest.mark.parametrize("code", [401, 403])
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_github_auth_failures_are_not_retried(method: str, code: int) -> None:
+    spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
     with (
-        patch("runner_modal.entrypoint.httpx.post", return_value=resp),
-        pytest.raises(AuthError, match="401"),
+        patch(
+            f"runner_modal.entrypoint.httpx.{method}", return_value=httpx.Response(code)
+        ) as request,
+        pytest.raises(AuthError, match=str(code)),
     ):
-        spec.mint_jitconfig(token="tok")
+        if method == "get":
+            spec.is_queued(token="tok", job_id=123)
+        else:
+            spec.mint_jitconfig(token="tok")
+    request.assert_called_once()
+
+
+def test_status_retries_transport_and_server_failures() -> None:
+    spec = JobSpec(repository="a/b", labels=["m"], runner_name="r")
+    request = httpx.Request("GET", "https://api.github.com/repos/a/b/actions/jobs/123")
+    with (
+        patch.object(JobSpec.is_queued.retry, "sleep"),
+        patch(
+            "runner_modal.entrypoint.httpx.get",
+            side_effect=[
+                httpx.ReadTimeout("transient"),
+                httpx.Response(503, request=request),
+                httpx.Response(200, json={"status": "queued"}, request=request),
+            ],
+        ) as get,
+    ):
+        assert spec.is_queued(token="tok", job_id=123)
+    assert get.call_count == 3

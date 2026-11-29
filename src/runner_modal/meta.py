@@ -15,6 +15,7 @@ DEFAULT_RUNNER_SHA256 = (
 )
 JOB_MODULE = "runner_modal.entrypoint"
 WEBHOOK_FUNCTION = "webhook"
+LAUNCH_FUNCTION = "launch"
 PACKAGE_VERSION = "0.1.0"
 # Documented install pin for operators (`uv add …`). Image builds install
 # runtime deps from PyPI and bake local ``runner_modal`` via
@@ -41,6 +42,7 @@ class RunnerMeta(BaseModel):
     name: str
     labels: list[str] = Field(default_factory=list)
     repositories: list[str] = Field(default_factory=list)
+    # Hard cap on concurrent webhook launcher inputs; direct Job.create bypasses it.
     max_concurrent: int | None = None
     cache: bool = False
     app_name: str | None = None

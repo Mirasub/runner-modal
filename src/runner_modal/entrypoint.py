@@ -1,8 +1,8 @@
-"""Job Sandbox entrypoint — mint JIT from Secret, run Actions runner.
+"""Job Sandbox entrypoint — read JIT from stdin, run Actions runner.
 
 ``python -m runner_modal.entrypoint``
 
-- ``GITHUB_TOKEN`` — from Modal Secret (required)
+- stdin — single-use JIT config (required)
 - ``RUNNER_JOB_SPEC`` — JSON ``JobSpec`` (required)
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 
 import httpx
@@ -36,6 +37,28 @@ class JitResponse(BaseModel):
     encoded_jit_config: str
 
 
+class JobStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    status: str
+
+
+retry_github = retry(
+    retry=(
+        retry_if_exception_type(httpx.TransportError)
+        | retry_if_exception(
+            lambda exc: (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code >= 500
+            )
+        )
+    ),
+    stop=stop_after_attempt(4),
+    wait=wait_exponential(multiplier=1, min=1, max=8),
+    reraise=True,
+)
+
+
 class JobSpec(BaseModel):
     """Non-secret inputs for ``python -m runner_modal.entrypoint``."""
 
@@ -48,11 +71,10 @@ class JobSpec(BaseModel):
     github_enterprise_domain: str | None = None
     use_docker: bool = False
 
-    def start(self, *, token: str) -> None:
+    def start(self, *, jit_config: str) -> None:
         if self.use_docker:
             self.boot_docker()
-        jit = self.mint_jitconfig(token=token)
-        os.execv(ACTIONS_RUNNER, [ACTIONS_RUNNER, "--jitconfig", jit])
+        os.execv(ACTIONS_RUNNER, [ACTIONS_RUNNER, "--jitconfig", jit_config])
 
     def boot_docker(self, *, attempts: int = 120) -> None:
         subprocess.Popen(
@@ -77,48 +99,55 @@ class JobSpec(BaseModel):
     def mint_jitconfig(self, *, token: str) -> str:
         if not token:
             raise AuthError("token is required to mint JIT config")
-        if self.repository.count("/") != 1:
-            raise ValueError(
-                f"repository must be 'owner/repo', got {self.repository!r}"
-            )
         if not self.labels:
             raise ValueError("labels must be non-empty")
 
-        owner, repo = self.repository.split("/", 1)
-        base = (
-            f"https://{self.github_enterprise_domain}/api/v3"
-            if self.github_enterprise_domain
-            else "https://api.github.com"
-        )
         return self.post_jitconfig(
-            f"{base}/repos/{owner}/{repo}/actions/runners/generate-jitconfig",
+            self.actions_url() + "/runners/generate-jitconfig",
             {
                 "name": self.runner_name,
                 "runner_group_id": self.runner_group_id,
                 "labels": self.labels,
             },
-            {
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "runner-modal",
-            },
+            self.headers(token),
         )
 
-    @retry(
-        retry=(
-            retry_if_exception_type((httpx.TransportError, httpx.TimeoutException))
-            | retry_if_exception(
-                lambda exc: (
-                    isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code >= 500
-                )
+    def actions_url(self) -> str:
+        if self.repository.count("/") != 1:
+            raise ValueError(
+                f"repository must be 'owner/repo', got {self.repository!r}"
             )
-        ),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1, min=1, max=8),
-        reraise=True,
-    )
+        base = (
+            f"https://{self.github_enterprise_domain}/api/v3"
+            if self.github_enterprise_domain
+            else "https://api.github.com"
+        )
+        return f"{base}/repos/{self.repository}/actions"
+
+    @staticmethod
+    def headers(token: str) -> dict[str, str]:
+        return {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "runner-modal",
+        }
+
+    @retry_github
+    def is_queued(self, *, token: str, job_id: int) -> bool:
+        if not token:
+            raise AuthError("token is required to check job status")
+        resp = httpx.get(
+            f"{self.actions_url()}/jobs/{job_id}",
+            headers=self.headers(token),
+            timeout=30.0,
+        )
+        if resp.status_code in (401, 403):
+            raise AuthError(f"get workflow job: HTTP {resp.status_code}")
+        resp.raise_for_status()
+        return JobStatus.model_validate(resp.json()).status == "queued"
+
+    @retry_github
     def post_jitconfig(
         self, url: str, payload: dict[str, object], headers: dict[str, str]
     ) -> str:
@@ -140,13 +169,10 @@ class JobSpec(BaseModel):
             raw = os.environ[JOB_SPEC_ENV]
         except KeyError as e:
             raise RuntimeError(f"{JOB_SPEC_ENV} is required") from e
-        try:
-            token = os.environ["GITHUB_TOKEN"]
-        except KeyError as e:
-            raise AuthError(
-                "GITHUB_TOKEN is required (modal.Secret on Job.create)"
-            ) from e
-        cls.model_validate_json(raw).start(token=token)
+        jit_config = sys.stdin.read().strip()
+        if not jit_config:
+            raise RuntimeError("JIT config is required on stdin")
+        cls.model_validate_json(raw).start(jit_config=jit_config)
 
 
 if __name__ == "__main__":

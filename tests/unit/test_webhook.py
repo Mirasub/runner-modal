@@ -1,4 +1,4 @@
-"""Tests for runner_modal.webhook — HMAC, admit, claim, outcomes."""
+"""Tests for webhook authentication, delivery idempotency, and launcher flow."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from runner_modal.exceptions import AuthError, ConcurrencyLimitError
+from runner_modal.exceptions import AuthError
 from runner_modal.meta import RunnerMeta
 from runner_modal.runner import Runner
 from runner_modal.webhook import (
@@ -29,7 +29,7 @@ HOOK = "hook"
 
 
 class MemoryDict:
-    """In-memory stand-in for ``modal.Dict`` claim/bind semantics."""
+    """In-memory stand-in for ``modal.Dict``."""
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
@@ -50,108 +50,74 @@ class MemoryDict:
         del self.data[key]
 
 
-def test_hmac_rejects_wrong_secret() -> None:
+def payload(
+    action: str = "queued", *, delivery: str = "delivery", **job: Any
+) -> tuple[bytes, dict[str, str]]:
+    workflow_job = {"id": 42, "run_id": 1, "labels": list(POOL_LABELS), **job}
     body = json.dumps(
         {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
+            "action": action,
+            "workflow_job": workflow_job,
             "repository": {"full_name": REPO},
         }
     ).encode()
+    headers = {
+        "X-GitHub-Event": "workflow_job",
+        "X-GitHub-Delivery": delivery,
+        "X-Hub-Signature-256": "sha256="
+        + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
+        "Content-Type": "application/json",
+    }
+    return body, headers
+
+
+def make_runner(
+    *, labels: list[str] | None = None, repositories: list[str] | None = None
+) -> Runner:
+    runner_labels = list(POOL_LABELS) if labels is None else labels
+    runner_repositories = [REPO] if repositories is None else repositories
+    runner = Runner.from_name(
+        "acme", labels=runner_labels, repositories=runner_repositories
+    )
+    runner.meta = RunnerMeta(
+        name="acme",
+        labels=runner_labels,
+        repositories=runner_repositories,
+        app_name="acme-ci",
+        github_secret_name="github-token",
+        webhook_secret_name="github-webhook",
+    )
+    return runner
+
+
+def make_app() -> WebhookApp:
+    with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
+        return WebhookApp("acme", webhook_secret=HOOK)
+
+
+def test_hmac_rejects_wrong_secret_and_requires_delivery_and_signature() -> None:
+    body, headers = payload()
+    bad = dict(
+        headers,
+        **{
+            "X-Hub-Signature-256": "sha256="
+            + hmac.new(b"wrong", body, hashlib.sha256).hexdigest()
+        },
+    )
     with pytest.raises(AuthError, match="mismatch"):
-        WorkflowJobEvent.from_request(
-            body,
-            {
-                "x-github-event": "workflow_job",
-                "x-github-delivery": "d1",
-                "x-hub-signature-256": "sha256="
-                + hmac.new(b"wrong", body, hashlib.sha256).hexdigest(),
-            },
-            secret=HOOK,
-        )
-
-
-def test_hmac_requires_delivery_and_signature_headers() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
+        WorkflowJobEvent.from_request(body, bad, secret=HOOK)
     with pytest.raises(AuthError, match="X-GitHub-Delivery"):
         WorkflowJobEvent.from_request(
             body,
-            {
-                "x-github-event": "workflow_job",
-                "x-hub-signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-            },
+            {k: v for k, v in headers.items() if k != "X-GitHub-Delivery"},
             secret=HOOK,
         )
     with pytest.raises(AuthError, match="X-Hub-Signature-256"):
         WorkflowJobEvent.from_request(
             body,
-            {"x-github-event": "workflow_job", "x-github-delivery": "d1"},
+            {k: v for k, v in headers.items() if k != "X-Hub-Signature-256"},
             secret=HOOK,
         )
-
-
-def test_event_parses_queued_and_ignores_completed() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    event = WorkflowJobEvent.from_request(
-        body,
-        {
-            "x-github-event": "workflow_job",
-            "x-github-delivery": "d1",
-            "x-hub-signature-256": "sha256="
-            + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-        },
-        secret=HOOK,
-    )
-    assert event is not None
-    assert event.action == "queued"
-    assert event.repo == REPO
-    assert event.delivery_id == "d1"
-
-    done = json.dumps(
-        {
-            "action": "completed",
-            "workflow_job": {"id": 1, "run_id": 2, "labels": []},
-            "repository": {"full_name": "a/b"},
-        }
-    ).encode()
-    assert (
-        WorkflowJobEvent.from_request(
-            done,
-            {
-                "x-github-event": "workflow_job",
-                "x-github-delivery": "d-done",
-                "x-hub-signature-256": "sha256="
-                + hmac.new(HOOK.encode(), done, hashlib.sha256).hexdigest(),
-            },
-            secret=HOOK,
-        )
-        is None
-    )
 
 
 def test_event_parses_form_urlencoded_github_payload() -> None:
@@ -160,786 +126,310 @@ def test_event_parses_form_urlencoded_github_payload() -> None:
     inner = json.dumps(
         {
             "action": "queued",
-            "workflow_job": {
-                "id": 7,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
+            "workflow_job": {"id": 7, "run_id": 1, "labels": list(POOL_LABELS)},
             "repository": {"full_name": REPO},
         }
     )
     body = urlencode({"payload": inner}).encode()
-    event = WorkflowJobEvent.from_request(
-        body,
-        {
-            "content-type": "application/x-www-form-urlencoded",
-            "x-github-event": "workflow_job",
-            "x-github-delivery": "d-form",
-            "x-hub-signature-256": "sha256="
-            + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-        },
-        secret=HOOK,
-    )
+    headers = {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-github-event": "workflow_job",
+        "x-github-delivery": "d-form",
+        "x-hub-signature-256": "sha256="
+        + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
+    }
+    event = WorkflowJobEvent.from_request(body, headers, secret=HOOK)
     assert event is not None
     assert event.job_id == 7
     assert event.delivery_id == "d-form"
 
 
-def test_claim_overwrites_stale_pending_without_object_id() -> None:
+def test_claim_conflict_returns_existing_and_release_only_deletes_unbound_pending() -> (
+    None
+):
     with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
         deliveries = DeliveryStore("acme")
-    deliveries.store["d-stale"] = DeliveryRecord(
+    assert deliveries.claim("new") is None
+    conflict = deliveries.claim("new")
+    assert conflict is not None and conflict.status == "pending"
+    deliveries.release("new")
+    assert deliveries.get("new") is None
+
+    deliveries.claim("bound")
+    deliveries.bind("bound", "fc-1")
+    deliveries.release("bound")
+    assert deliveries.get("bound").object_id == "fc-1"  # type: ignore[union-attr]
+
+
+def test_claim_overwrites_stale_unbound_pending_but_not_bound_pending() -> None:
+    with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
+        deliveries = DeliveryStore("acme")
+    deliveries.store["stale"] = DeliveryRecord(
         status="pending", ts=time.time() - PENDING_TTL_SECONDS - 1
     ).model_dump(mode="json")
-
-    assert deliveries.claim("d-stale") is None
-    record = deliveries.get("d-stale")
-    assert record is not None
-    assert record.status == "pending"
-    assert record.object_id is None
-    assert time.time() - record.ts < 5
-
-
-def test_claim_never_reclaims_pending_with_object_id() -> None:
-    with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
-        deliveries = DeliveryStore("acme")
-    deliveries.store["d-bound"] = DeliveryRecord(
-        status="pending",
-        ts=time.time() - PENDING_TTL_SECONDS - 1,
-        object_id="sb-bound",
+    assert deliveries.claim("stale") is None
+    assert deliveries.get("stale").object_id is None  # type: ignore[union-attr]
+    deliveries.store["bound"] = DeliveryRecord(
+        status="pending", ts=time.time() - PENDING_TTL_SECONDS - 1, object_id="call"
     ).model_dump(mode="json")
-
-    got = deliveries.claim("d-bound")
-    assert got is not None
-    assert got.object_id == "sb-bound"
-    assert deliveries.get("d-bound") is not None
-    assert deliveries.get("d-bound").object_id == "sb-bound"  # type: ignore[union-attr]
+    assert deliveries.claim("bound").object_id == "call"  # type: ignore[union-attr]
 
 
-def test_claim_put_skip_if_exists_returns_existing() -> None:
-    with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
-        deliveries = DeliveryStore("acme")
-    assert deliveries.claim("d-new") is None
-    again = deliveries.claim("d-new")
-    assert again is not None
-    assert again.status == "pending"
-    assert again.object_id is None
-
-
-def test_release_only_while_pending_unbound() -> None:
-    with patch("runner_modal.webhook.modal.Dict.from_name", return_value=MemoryDict()):
-        deliveries = DeliveryStore("acme")
-    deliveries.claim("d1")
-    deliveries.release("d1")
-    assert deliveries.get("d1") is None
-
-    deliveries.claim("d2")
-    deliveries.bind("d2", "sb-1")
-    deliveries.release("d2")
-    assert deliveries.get("d2") is not None
-    assert deliveries.get("d2").object_id == "sb-1"  # type: ignore[union-attr]
-
-
-def test_bind_failure_releases_only_when_terminate_succeeds() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    fake_job = MagicMock()
-    fake_job.object_id = "sb-ok"
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+def test_queued_spawns_once_and_binds_function_call_id_without_capacity_gate() -> None:
+    app = make_app()
+    runner = make_runner()
+    call = MagicMock(object_id="fc-42")
+    launcher = MagicMock()
+    launcher.spawn.return_value = call
+    body, headers = payload(delivery="d-queued")
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "bind", side_effect=RuntimeError("dict down")),
-        patch.object(DeliveryStore, "release") as release,
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=MagicMock()),
-        patch.object(runner, "job_app", return_value=MagicMock()),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create", return_value=fake_job),
-    ):
-        fake_job.terminate.side_effect = RuntimeError("terminate failed")
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 503
-        release.assert_not_called()
-
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "bind", side_effect=RuntimeError("dict down")),
-        patch.object(DeliveryStore, "release") as release,
         patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=MagicMock()),
-        patch.object(runner, "job_app", return_value=MagicMock()),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create", return_value=fake_job),
-    ):
-        fake_job.terminate.side_effect = None
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d2",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 503
-        fake_job.terminate.assert_called()
-        release.assert_called_once_with("d2")
-
-
-def test_queued_job_accepted_with_object_id() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    fake_job = MagicMock()
-    fake_job.object_id = "sb-ok"
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
-    gh = MagicMock()
-    app = MagicMock()
-
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "bind") as bind,
-        patch.object(DeliveryStore, "mark_done") as mark_done,
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=gh),
-        patch.object(runner, "job_app", return_value=app),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(
+            runner,
+            "has_capacity",
+            side_effect=AssertionError("capacity checked"),
+            create=True,
+        ),
         patch(
-            "runner_modal.webhook.Runner.Job.create",
-            return_value=fake_job,
-        ) as create,
+            "runner_modal.webhook.modal.Function.from_name", return_value=launcher
+        ) as from_name,
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "deliv-1",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        response = TestClient(app.fastapi).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 200
-        assert resp.json() == {"object_id": "sb-ok", "name": "job-42"}
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "accepted"
-        bind.assert_called_once_with("deliv-1", "sb-ok")
-        mark_done.assert_called_once_with("deliv-1", "sb-ok")
-        assert create.call_args.kwargs["github_secret"] is gh
-        assert create.call_args.kwargs["app"] is app
-
-
-def test_bad_hmac_returns_401() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    with patch.object(DeliveryStore, "__init__", lambda self, name: None):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(b"wrong", body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        assert response.status_code == 202
+        assert response.json() == {"object_id": "fc-42", "name": "job-42"}
+        assert response.headers["X-Runner-Modal-Outcome"] == "accepted"
+        from_name.assert_called_once()
+        launcher.spawn.assert_called_once()
+        record = app.deliveries.get("d-queued")
+        assert (
+            record is not None
+            and record.status == "done"
+            and record.object_id == "fc-42"
         )
-        assert resp.status_code == 401
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "auth"
-        assert resp.headers.get("X-Runner-Modal-Reason") == "hmac"
-
-
-def test_ignored_event_returns_204_with_reason() -> None:
-    body = json.dumps(
-        {
-            "action": "completed",
-            "workflow_job": {"id": 1, "run_id": 1, "labels": []},
-            "repository": {"full_name": "a/b"},
-        }
-    ).encode()
-    with patch.object(DeliveryStore, "__init__", lambda self, name: None):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        assert app.deliveries.store.get(f"delivery:{REPO}:{42}") == "d-queued"
+        duplicate = TestClient(app.fastapi).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "ignored"
-        assert resp.headers.get("X-Runner-Modal-Reason") == "event_filtered"
+        assert duplicate.status_code == 202
+        assert duplicate.headers["X-Runner-Modal-Outcome"] == "duplicate"
+        launcher.spawn.assert_called_once()
 
 
-def test_label_mismatch_returns_204_and_does_not_create() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": ["self-hosted", "modal"],
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+def test_cancelled_event_cancels_queued_call_and_terminates_job() -> None:
+    app = make_app()
+    runner = make_runner()
+    call = MagicMock(object_id="fc-42")
+    launcher = MagicMock()
+    launcher.spawn.return_value = call
+    sandbox = MagicMock()
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create") as create,
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.Function.from_name", return_value=launcher),
+        patch(
+            "runner_modal.webhook.modal.FunctionCall.from_id", return_value=call
+        ) as from_id,
+        patch(
+            "runner_modal.webhook.Runner.Job.from_name", return_value=sandbox
+        ) as from_job,
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        client = TestClient(app.fastapi)
+        body, headers = payload(delivery="d-queued")
+        assert client.post("/github", content=body, headers=headers).status_code == 202
+        cancel_body, cancel_headers = payload(
+            "completed", delivery="d-cancelled", conclusion="cancelled"
         )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "ignored"
-        assert resp.headers.get("X-Runner-Modal-Reason") == "label_mismatch"
-        create.assert_not_called()
+        response = client.post("/github", content=cancel_body, headers=cancel_headers)
+        assert response.status_code == 204
+        assert response.headers["X-Runner-Modal-Outcome"] == "cancelled"
+        from_id.assert_called_once_with("fc-42", client=runner.client)
+        call.cancel.assert_called_once()
+        from_job.assert_called_once()
+        sandbox.terminate.assert_called_once()
+        assert app.deliveries.store.get(f"cancelled:{REPO}:{42}") is True
 
 
-def test_repo_mismatch_returns_204_and_does_not_create() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=["other/repo"])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=["other/repo"],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+def test_in_flight_delivery_returns_503_without_spawn() -> None:
+    app = make_app()
+    app.deliveries.claim("d-busy")
+    runner = make_runner()
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create") as create,
-    ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Reason") == "repository_mismatch"
-        create.assert_not_called()
-
-
-def test_missing_self_hosted_returns_204() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": ["modal", "acme"],
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=["modal", "acme"], repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=["modal", "acme"],
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
         patch.object(runner, "hydrate"),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create") as create,
+        patch("runner_modal.webhook.modal.Function.from_name") as from_name,
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        body, headers = payload(delivery="d-busy")
+        response = TestClient(app.fastapi).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Reason") == "missing_self_hosted"
-        create.assert_not_called()
-
-
-def test_empty_pool_labels_returns_204() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=[], repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=[],
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create") as create,
-    ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Reason") == "empty_pool_labels"
-        create.assert_not_called()
-
-
-def test_cancelled_terminates_matching_job() -> None:
-    body = json.dumps(
-        {
-            "action": "cancelled",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    job = MagicMock()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.from_name", return_value=job),
-    ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "cancelled"
-        job.terminate.assert_called_once()
-
-
-def test_cancelled_skips_repo_mismatch() -> None:
-    body = json.dumps(
-        {
-            "action": "cancelled",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=["other/repo"])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=["other/repo"],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.from_name") as from_name,
-    ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 204
-        assert resp.headers.get("X-Runner-Modal-Reason") == "repository_mismatch"
+        assert response.status_code == 503
+        assert response.headers["X-Runner-Modal-Outcome"] == "busy"
         from_name.assert_not_called()
 
 
-def test_duplicate_delivery_returns_existing_object_id() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    done = DeliveryRecord(status="done", ts=time.time(), object_id="sb-dup")
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+@pytest.mark.parametrize(
+    ("labels", "repositories", "reason"),
+    [
+        ([*POOL_LABELS, "extra"], [REPO], "label_mismatch"),
+        (POOL_LABELS, ["other/repo"], "repository_mismatch"),
+    ],
+)
+def test_admission_mismatch_ignores_without_spawn(
+    labels: list[str], repositories: list[str], reason: str
+) -> None:
+    runner = make_runner(labels=labels, repositories=repositories)
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=done),
-        patch.object(runner, "hydrate"),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create") as create,
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.Function.from_name") as from_name,
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        body, headers = payload()
+        response = TestClient(make_app().fastapi).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 200
-        assert resp.json()["object_id"] == "sb-dup"
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "duplicate"
-        create.assert_not_called()
+        assert response.status_code == 204
+        assert response.headers["X-Runner-Modal-Reason"] == reason
+        from_name.assert_not_called()
 
 
-def test_in_flight_delivery_returns_503() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    pending = DeliveryRecord(status="pending", ts=time.time())
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
+def test_bad_hmac_returns_401() -> None:
+    body, headers = payload()
+    headers["X-Hub-Signature-256"] = (
+        "sha256=" + hmac.new(b"wrong", body, hashlib.sha256).hexdigest()
     )
+    response = TestClient(make_app().fastapi).post(
+        "/github", content=body, headers=headers
+    )
+    assert response.status_code == 401
+    assert response.headers["X-Runner-Modal-Outcome"] == "auth"
+
+
+def test_ambiguous_spawn_failure_retains_claim_and_returns_server_error() -> None:
+    app = make_app()
+    runner = make_runner()
+    body, headers = payload(delivery="d-spawn-fail")
+    launcher = MagicMock()
+    launcher.spawn.side_effect = RuntimeError("spawn failed")
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=pending),
-        patch.object(runner, "hydrate"),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.Function.from_name", return_value=launcher),
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        response = TestClient(app.fastapi, raise_server_exceptions=False).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 503
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "busy"
-        assert resp.headers.get("X-Runner-Modal-Reason") == "delivery_in_progress"
+        launcher.spawn.assert_called_once()
+    assert response.status_code == 500
+    record = app.deliveries.get("d-spawn-fail")
+    assert record is not None and record.status == "spawning"
 
 
-def test_capacity_full_releases_claim_and_returns_503() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+def test_bind_failure_returns_503_without_releasing_claim() -> None:
+    app = make_app()
+    runner = make_runner()
+    body, headers = payload(delivery="d-bind-fail")
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "release") as release,
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=MagicMock()),
-        patch.object(runner, "job_app", return_value=MagicMock()),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(runner, "hydrate"),
         patch(
-            "runner_modal.webhook.Runner.Job.create",
-            side_effect=ConcurrencyLimitError("full"),
+            "runner_modal.webhook.modal.Function.from_name",
+            return_value=MagicMock(
+                spawn=MagicMock(return_value=MagicMock(object_id="fc"))
+            ),
+        ),
+        patch.object(app.deliveries, "bind", side_effect=RuntimeError("dict down")),
+    ):
+        response = TestClient(app.fastapi).post(
+            "/github", content=body, headers=headers
+        )
+    assert response.status_code == 503
+    assert response.headers["X-Runner-Modal-Outcome"] == "bind_failed"
+    record = app.deliveries.get("d-bind-fail")
+    assert record is not None and record.status == "spawning"
+    with patch("runner_modal.webhook.time.time", return_value=record.ts + 3600):
+        assert app.deliveries.claim("d-bind-fail") == record
+
+
+def test_mark_done_failure_still_accepts_bound_call() -> None:
+    app = make_app()
+    runner = make_runner()
+    body, headers = payload(delivery="d-mark-fail")
+    launcher = MagicMock()
+    launcher.spawn.return_value = MagicMock(object_id="fc")
+    with (
+        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.Function.from_name", return_value=launcher),
+        patch.object(
+            app.deliveries, "mark_done", side_effect=RuntimeError("dict down")
         ),
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        response = TestClient(app.fastapi).post(
+            "/github", content=body, headers=headers
         )
-        assert resp.status_code == 503
-        assert resp.headers.get("X-Runner-Modal-Outcome") == "capacity"
-        release.assert_called_once_with("d")
+    assert response.status_code == 202
+    assert response.json()["object_id"] == "fc"
+    assert app.deliveries.get("d-mark-fail").object_id == "fc"  # type: ignore[union-attr]
 
 
-def test_create_failure_releases_claim() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
+def test_ignored_event_returns_204_with_reason() -> None:
+    body, headers = payload("completed")
+    response = TestClient(make_app().fastapi).post(
+        "/github", content=body, headers=headers
     )
-    with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "mark_done") as mark_done,
-        patch.object(DeliveryStore, "release") as release,
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=MagicMock()),
-        patch.object(runner, "job_app", return_value=MagicMock()),
-        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch(
-            "runner_modal.webhook.Runner.Job.create",
-            side_effect=RuntimeError("boom"),
-        ),
-    ):
-        resp = TestClient(
-            WebhookApp("acme", webhook_secret=HOOK).fastapi,
-            raise_server_exceptions=False,
-        ).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d-fail",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
-        )
-        assert resp.status_code == 500
-        mark_done.assert_not_called()
-        release.assert_called_once_with("d-fail")
+    assert response.status_code == 204
+    assert response.headers["X-Runner-Modal-Outcome"] == "ignored"
+    assert response.headers["X-Runner-Modal-Reason"] == "event_filtered"
 
 
-def test_mark_done_failure_after_bind_still_accepts() -> None:
-    body = json.dumps(
-        {
-            "action": "queued",
-            "workflow_job": {
-                "id": 42,
-                "run_id": 1,
-                "labels": list(POOL_LABELS),
-            },
-            "repository": {"full_name": REPO},
-        }
-    ).encode()
-    fake_job = MagicMock()
-    fake_job.object_id = "sb-ok"
-    runner = Runner.from_name("acme", labels=POOL_LABELS, repositories=[REPO])
-    runner.meta = RunnerMeta(
-        name="acme",
-        labels=list(POOL_LABELS),
-        repositories=[REPO],
-        app_name="acme-ci",
-        github_secret_name="github-token",
-        webhook_secret_name="github-webhook",
-    )
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [(["modal", "acme"], "missing_self_hosted"), ([], "empty_pool_labels")],
+)
+def test_missing_self_hosted_or_empty_pool_is_ignored(
+    labels: list[str], reason: str
+) -> None:
+    runner = make_runner(labels=labels)
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(DeliveryStore, "claim", return_value=None),
-        patch.object(DeliveryStore, "bind"),
-        patch.object(DeliveryStore, "mark_done", side_effect=RuntimeError("dict")),
-        patch.object(DeliveryStore, "release") as release,
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "github_secret", return_value=MagicMock()),
-        patch.object(runner, "job_app", return_value=MagicMock()),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
-        patch("runner_modal.webhook.Runner.Job.create", return_value=fake_job),
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.Function.from_name") as from_name,
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).post(
-            "/github",
-            content=body,
-            headers={
-                "X-GitHub-Event": "workflow_job",
-                "X-GitHub-Delivery": "d",
-                "X-Hub-Signature-256": "sha256="
-                + hmac.new(HOOK.encode(), body, hashlib.sha256).hexdigest(),
-                "Content-Type": "application/json",
-            },
+        body, headers = payload(
+            labels=[] if reason == "missing_self_hosted" else list(POOL_LABELS)
         )
-        assert resp.status_code == 200
-        assert resp.json()["object_id"] == "sb-ok"
-        release.assert_not_called()
+        response = TestClient(make_app().fastapi).post(
+            "/github", content=body, headers=headers
+        )
+    assert response.status_code == 204
+    assert response.headers["X-Runner-Modal-Reason"] == reason
+    from_name.assert_not_called()
+
+
+def test_cancelled_event_skips_repository_mismatch() -> None:
+    runner = make_runner(repositories=["other/repo"])
+    with (
+        patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(runner, "hydrate"),
+        patch("runner_modal.webhook.modal.FunctionCall.from_id") as from_id,
+        patch("runner_modal.webhook.Runner.Job.from_name") as from_job,
+    ):
+        body, headers = payload("completed", conclusion="cancelled")
+        response = TestClient(make_app().fastapi).post(
+            "/github", content=body, headers=headers
+        )
+    assert response.status_code == 204
+    assert response.headers["X-Runner-Modal-Outcome"] == "ignored"
+    assert response.headers["X-Runner-Modal-Reason"] == "repository_mismatch"
+    from_id.assert_not_called()
+    from_job.assert_not_called()
 
 
 def test_health_reports_labels_and_concurrency() -> None:
-    runner = Runner.from_name(
-        "acme", labels=POOL_LABELS, repositories=[REPO], max_concurrent=20
-    )
+    runner = make_runner()
     runner.meta = RunnerMeta(
         name="acme",
         labels=list(POOL_LABELS),
@@ -951,19 +441,25 @@ def test_health_reports_labels_and_concurrency() -> None:
         webhook_secret_name="github-webhook",
         job_image_name="acme-job",
     )
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(
+        name="acme",
+        labels=POOL_LABELS,
+        repositories=[REPO],
+        active_runners=2,
+        max_concurrent=20,
+    )
     with (
-        patch.object(DeliveryStore, "__init__", lambda self, name: None),
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "active_count", return_value=2),
         patch("runner_modal.webhook.Runner.from_name", return_value=runner),
+        patch.object(runner, "info", return_value=info),
     ):
-        resp = TestClient(WebhookApp("acme", webhook_secret=HOOK).fastapi).get(
-            "/health"
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["runner"] == "acme"
-        assert body["labels"] == POOL_LABELS
-        assert body["repositories"] == 1
-        assert body["active_runners"] == 2
-        assert body["max_concurrent"] == 20
+        response = TestClient(make_app().fastapi).get("/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "runner": "acme",
+        "labels": POOL_LABELS,
+        "repositories": 1,
+        "active_runners": 2,
+        "max_concurrent": 20,
+    }

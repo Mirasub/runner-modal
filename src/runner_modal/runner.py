@@ -7,14 +7,13 @@ import re
 import time
 import uuid
 from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import PurePosixPath
 from typing import ClassVar, Self
 
 import modal
 
 from runner_modal.entrypoint import JOB_SPEC_ENV, JobSpec
-from runner_modal.exceptions import ConcurrencyLimitError
 from runner_modal.meta import (
     CONTROL_PLANE_DEPS,
     DEFAULT_RUNNER_SHA256,
@@ -23,6 +22,7 @@ from runner_modal.meta import (
     JOB_KIND,
     JOB_MODULE,
     KIND_TAG,
+    LAUNCH_FUNCTION,
     META_KEY,
     POOL_TAG,
     WEBHOOK_FUNCTION,
@@ -33,6 +33,10 @@ from runner_modal.meta import (
 RUNNER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,127}$")
 WEBHOOK_TIMEOUT_SECONDS = 300
 WEBHOOK_MAX_INPUTS = 64
+
+
+JOB_TIMEOUT_SECONDS = 3600
+LAUNCH_MARGIN_SECONDS = 600
 
 
 class RunnerObjects:
@@ -215,7 +219,7 @@ class Runner:
             runner: Runner,
             *,
             repository: str,
-            github_secret: modal.Secret,
+            jit_config: str,
             app: modal.App | None = None,
             labels: Sequence[str] | None = None,
             runner_group_id: int | None = None,
@@ -228,7 +232,7 @@ class Runner:
                 str | os.PathLike[str], modal.Volume | modal.CloudBucketMount
             ]
             | None = None,
-            timeout: int = 60 * 60,
+            timeout: int = JOB_TIMEOUT_SECONDS,
             idle_timeout: int | None = None,
             workdir: str | None = None,
             cpu: float | None = None,
@@ -248,8 +252,8 @@ class Runner:
         ) -> Runner.Job:
             """Create a job Sandbox (eager) — same role as ``modal.Sandbox.create``.
 
-            ``github_secret`` must provide ``GITHUB_TOKEN``. JIT mint runs inside
-            the Sandbox via ``python -m runner_modal.entrypoint``.
+            Pass a single-use ``jit_config`` via stdin, never via env or a Secret.
+            Direct calls bypass the webhook launcher's concurrency cap.
             """
             if repository.count("/") != 1:
                 raise ValueError(f"repository must be 'owner/repo', got {repository!r}")
@@ -259,11 +263,8 @@ class Runner:
             reason = runner.admit_reason(merged_labels, repository)
             if reason is not None:
                 raise ValueError(f"Job.create rejected: {reason}")
-            if not runner.has_capacity():
-                raise ConcurrencyLimitError(
-                    f"Runner {runner.name!r} at max_concurrent="
-                    f"{runner.meta.max_concurrent}"
-                )
+            if not jit_config.strip():
+                raise ValueError("jit_config must be non-empty")
 
             group_id = (
                 runner_group_id
@@ -333,7 +334,7 @@ class Runner:
                 app=app,
                 image=image,
                 env=run_env,
-                secrets=[github_secret, *(secrets or [])],
+                secrets=secrets or [],
                 volumes=vol_map,
                 timeout=timeout,
                 idle_timeout=job_idle,
@@ -353,6 +354,14 @@ class Runner:
                 environment_name=environment_name or runner.environment_name,
                 client=client or runner.client,
             )
+            try:
+                sandbox.stdin.write(jit_config.encode())
+                sandbox.stdin.write_eof()
+                sandbox.stdin.drain()
+            except BaseException:
+                with suppress(Exception):
+                    sandbox.terminate()
+                raise
             return cls(sandbox)
 
         @property
@@ -484,11 +493,12 @@ class Runner:
         cpu: float | None = None,
         memory: int | None = None,
     ) -> Self:
-        """Register ASGI webhook Function on ``app`` (definition-time).
+        """Register webhook and launcher Functions on ``app`` (definition-time).
 
-        Call once per App. ``github_secret`` (``GITHUB_TOKEN``) mounts on Jobs only.
+        Call once per App. ``github_secret`` (``GITHUB_TOKEN``) mounts on launch only.
         ``webhook_secret`` (``WEBHOOK_SECRET``) mounts on the webhook Function only.
         ``repositories`` and ``labels`` are required — webhook admission is fail-closed.
+        ``max_concurrent`` caps launcher inputs; additional calls queue in Modal.
         ``cpu`` / ``memory`` / ``gpu`` are default Job Sandbox resources.
         ``min_containers`` defaults to ``0``; ``buffer_containers`` defaults to ``1``.
         """
@@ -631,6 +641,15 @@ class Runner:
                 modal.asgi_app()(webhook_entry)
             )
         )
+        app.function(
+            name=LAUNCH_FUNCTION,
+            image=control_image,
+            secrets=[github_secret],
+            env={"RUNNER_MODAL_NAME": name},
+            max_containers=runner.meta.max_concurrent,
+            retries=0,
+            timeout=JOB_TIMEOUT_SECONDS + LAUNCH_MARGIN_SECONDS,
+        )(launch)
         return runner
 
     @classmethod
@@ -813,7 +832,7 @@ class Runner:
         )
 
     def has_capacity(self, *, app_id: str | None = None) -> bool:
-        """Soft list-then-create check (not a reservation)."""
+        """Report Sandbox headroom only; not a reservation or launcher queue check."""
         self.hydrate()
         limit = self.meta.max_concurrent
         if limit is None:
@@ -835,3 +854,35 @@ class Runner:
             webhook_secret_name=self.meta.webhook_secret_name,
             job_image_name=self.meta.job_image_name,
         )
+
+
+def launch(spec: JobSpec, job_id: int) -> None:
+    """Hold one Modal Function slot for the lifetime of a webhook job."""
+    from runner_modal.webhook import DeliveryStore
+
+    runner = Runner.from_name(os.environ["RUNNER_MODAL_NAME"])
+    deliveries = DeliveryStore(runner.name)
+    token = os.environ["GITHUB_TOKEN"]
+    if deliveries.is_cancelled(spec.repository, job_id) or not spec.is_queued(
+        token=token, job_id=job_id
+    ):
+        return
+    jit_config = spec.mint_jitconfig(token=token)
+    if deliveries.is_cancelled(spec.repository, job_id):
+        return
+    job = Runner.Job.create(
+        runner,
+        app=runner.job_app(),
+        repository=spec.repository,
+        labels=spec.labels,
+        name=spec.runner_name,
+        jit_config=jit_config,
+    )
+    finished = False
+    try:
+        if not deliveries.is_cancelled(spec.repository, job_id):
+            job.wait()
+            finished = True
+    finally:
+        if not finished:
+            job.terminate()
