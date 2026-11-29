@@ -44,9 +44,10 @@ modal secret create github-token GITHUB_TOKEN=ghp_xxx
 modal secret create github-webhook WEBHOOK_SECRET=$(openssl rand -hex 32)
 ```
 
-Use a fine-scoped GitHub App or PAT that can call
-`POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig`
-on allowlisted repos.
+The webhook Function mounts only `WEBHOOK_SECRET`. A separate launcher
+Function mounts `GITHUB_TOKEN` and mints the JIT config. Use a PAT with
+Administration read/write and Actions read on the allowlisted repos; it is
+held only by the launcher, never by the webhook or workflow Sandbox.
 
 ### 2. Deploy
 
@@ -98,32 +99,41 @@ stays small (`buffer_containers=1` by default).
 |---------|--------|
 | HTTP 401 | Webhook secret ≠ Modal `WEBHOOK_SECRET` |
 | HTTP 204 + `X-Runner-Modal-Reason` | Admit miss: allowlist, labels, missing `self-hosted` |
-| HTTP 503 | Soft `max_concurrent`, or delivery in flight |
+| HTTP 503 | Delivery already in progress or FunctionCall ID binding failed; not capacity |
 | Job queued forever | Sandbox logs (JIT / boot); `GET /health`; Function `*.modal.run` URL |
 
 ## How it works
 
 ```text
 GitHub workflow_job
-  → webhook (Function + asgi_app)
-  → admit (repo + labels)
-  → claim delivery ID
-  → Job.create → Sandbox
-  → python -m runner_modal.entrypoint
-  → mint JIT → ./run.sh --jitconfig …
+  → webhook (Function + asgi_app; WEBHOOK_SECRET only)
+  → HMAC, admission, claim delivery
+  → launcher FunctionCall (HTTP 202 + call ID; GITHUB_TOKEN only)
+  → mint JIT → Job.create(jit_config=…) → Sandbox (JIT via stdin)
 ```
 
-`max_concurrent` is soft (list-then-create). See [SECURITY.md](SECURITY.md).
+Launcher-managed jobs use the native Function queue with
+`max_containers=max_concurrent` as a hard cap. It does not limit direct
+`Job.create`, and `has_capacity` is only soft reporting. Capacity does not
+produce HTTP 503. Cancellation cancels the launcher FunctionCall and terminates
+the associated Sandbox. The runner receives JIT config in argv, and an
+infrastructure hard crash can escape cleanup. GitHub may queue a job for up to
+24 hours; GitHub does not automatically redeliver it afterward.
+
+The first consumer, Mirasub (`Netspot_Services`), uses defaults
+`max_concurrent=2`, `cpu=2`, `memory=4096`, CPU only. See [SECURITY.md](SECURITY.md).
 
 ## Imperative jobs
 
 ```python
+# Create/mint this single-use JIT config separately; direct Job.create needs
+# no GitHub token.
+single_use_jit_config = "..."
 job = Runner.Job.create(
     runner,
     repository="YOUR_ORG/YOUR_REPO",
     labels=["self-hosted", "modal", "ci", "job-1"],
-    github_secret=github,
-    gpu="T4",
+    jit_config=single_use_jit_config,
 )
 job.wait()
 ```

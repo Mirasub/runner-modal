@@ -6,11 +6,11 @@
 
 - Control plane is a Function `@modal.asgi_app` (not Modal Server). URL host is `*.modal.run`.
 - `Runner.create` uses `region=` (not `compute_region=`). Meta field `webhook_function` replaces `server_name`.
-- `Runner.create` requires `github_secret`, `webhook_secret`, non-empty `repositories` and `labels`.
+- `Runner.create` requires `webhook_secret`, non-empty `repositories` and `labels`; launcher `GITHUB_TOKEN` is configured separately.
 - `cpu` / `memory` / `gpu` on `Runner.create` are Job Sandbox defaults (not control-plane resources).
 - Default `min_containers=0`, `buffer_containers=1`, `cache=False`.
 - Images install runtime deps from PyPI and bake local `runner_modal` (`add_local_python_source`).
-- `Runner.Job.create` takes `github_secret=`. Webhook mounts only `webhook_secret`; Jobs mount only `github_secret`.
+- Webhook mounts only `WEBHOOK_SECRET`; launcher alone mounts `GITHUB_TOKEN`. Direct `Runner.Job.create` takes a single-use `jit_config` over stdin, not a GitHub token.
 - Module `api` / `server` → `webhook`. Removed `StageClock` / `runner_modal.profile`.
 - Job Sandbox entrypoint module is `runner_modal.entrypoint` (`python -m runner_modal.entrypoint`).
 - `Runner.Job.wait()` matches unbounded `Sandbox.wait` (no `timeout=`).
@@ -32,7 +32,9 @@
 
 ### Changed
 
-- Bind failure: release claim only after confirmed `terminate`; otherwise leave claim and return 503.
+- Fork launcher model: webhook validates HMAC/admission, claims delivery, and starts a launcher Function call (HTTP 202 with FunctionCall ID). The native queue's `max_containers=max_concurrent` is a hard cap for launcher-managed jobs only; direct `Job.create` bypasses it. `has_capacity` is soft reporting, and capacity does not return 503.
+- Launcher mints JIT config and passes it to `Job.create` through stdin. Cancellation cancels the FunctionCall and terminates its Sandbox; JIT is visible in runner argv, and infrastructure hard crashes can escape cleanup. GitHub queues self-hosted jobs for up to 24 hours and does not automatically redeliver failed webhooks.
+- First consumer Mirasub (`Netspot_Services`) defaults to `max_concurrent=2`, `cpu=2`, `memory=4096`, CPU only.
 - Stale delivery reclaim overwrites in place (no delete-then-put).
 - Maintainer CI App lives at `scripts/ci_app.py` (not under `examples/`).
 - Install pin is `git+…@v0.1.0` (`PACKAGE_SPEC`).

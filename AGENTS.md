@@ -28,7 +28,7 @@ Concise always-on rules for this repo. Prefer Modal SDK shapes, idiomatic Python
 - Public primitives take kwargs / `modal.Secret` handles. No ambient `os.environ.get` for credentials or product config on `Runner` / `Job` / `WebhookApp`.
 - Clients and scripts may use env / Modal CLI tokens. Optional `client=` like Modal entities.
 - In-container entrypoints (`webhook()` ASGI entry, `python -m runner_modal.entrypoint`) may read only values **mounted** via `secrets=` / `env=` at create time; KeyError if missing.
-- Split Secrets: `github_secret` (`GITHUB_TOKEN`, Jobs only) and `webhook_secret` (`WEBHOOK_SECRET`, webhook Function only). Never co-mount webhook into Jobs.
+- Fork secret split: `webhook_secret` (`WEBHOOK_SECRET`, webhook Function only) and launcher-only `GITHUB_TOKEN` secret. Never mount either secret in workflow Sandboxes.
 
 ## Python construction & style
 
@@ -47,13 +47,12 @@ Concise always-on rules for this repo. Prefer Modal SDK shapes, idiomatic Python
 - Do not wrap Modal / httpx failures in `RunnerError`. Propagate; map only product/auth cases.
 - FastAPI: HTTP status conveys success. Response models without `ok: bool`. Use `HTTPException` for 401 / 400 / 503.
 - Sync I/O (Modal SDK, httpx): use sync `def` endpoints or `asyncio.to_thread`. Never block `async def` handlers with sync Modal/httpx calls.
-- Credentials via required named Secrets on `Runner.create(github_secret=…, webhook_secret=…)` and `Job.create(github_secret=…)`. Never put `GITHUB_TOKEN`, `WEBHOOK_SECRET`, or JIT strings in Sandbox `env=` dicts.
-- JIT mint runs only inside the Job (`python -m runner_modal.entrypoint`) from `GITHUB_TOKEN` injected by `github_secret=`. `WebhookApp` takes an explicit `webhook_secret=`; ASGI entry `webhook()` requires mounted `WEBHOOK_SECRET` / `RUNNER_MODAL_NAME` (KeyError if missing).
+- Keep `GITHUB_TOKEN`, `WEBHOOK_SECRET`, and JIT strings out of Sandbox `env=` dicts. In this fork, the launcher mints JIT using its mounted `GITHUB_TOKEN` and passes the single-use config via stdin; direct `Job.create` accepts that config without a GitHub token. `webhook()` requires mounted `WEBHOOK_SECRET` / `RUNNER_MODAL_NAME` (KeyError if missing).
 - Verify GitHub webhooks with `hmac.compare_digest` on the raw body before parse. Require `X-GitHub-Delivery` (no job-id fallback).
 
 ## Concurrency & shared state
 
-- Webhook idempotency: **claim** the delivery ID before side effects (`put` / `skip_if_exists`). Bind `object_id` after successful create before relying on TTL reclaim. Never release after successful create unless terminate is confirmed.
+- Webhook idempotency: **claim** the delivery ID before side effects (`put` / `skip_if_exists`). Fence it before spawn, then bind the FunctionCall `object_id`; never TTL-reclaim an ambiguous submission.
 - Soft list-based capacity is enough — never fake linearizable concurrency locks.
 - Shared Modal Dict writes: prefer conditional writes for init and idempotency keys. Redeploy overwrites Runner meta (last deploy wins).
 - Do not full-scan / trim entire Dict stores on every request without an explicit GC strategy (separate hot path from opportunistic cleanup).
@@ -78,15 +77,35 @@ Concise always-on rules for this repo. Prefer Modal SDK shapes, idiomatic Python
 - `ok: bool` on HTTP response models
 - Blanket `except Exception: raise RunnerError(...)`
 - Exception taxonomy for every Modal failure mode
-- Tokens or JIT in `env=`; `os.environ.get` credential fallbacks; minting JIT in the parent process; co-mounting `WEBHOOK_SECRET` into Jobs
+- Tokens or JIT in `env=`; `os.environ.get` credential fallbacks; minting JIT outside the launcher for webhook-managed jobs; mounting `WEBHOOK_SECRET` or `GITHUB_TOKEN` in workflow Sandboxes
 - Blocking the asyncio event loop with Modal / httpx in `async def`
-- Claim-after-create webhook deliveries; reclaiming pending claims that already have `object_id`
+- Claim-after-spawn webhook deliveries; reclaiming spawning or bound claims
 - Treating soft capacity as a hard reservation
 - Inheriting Modal SDK types for the product API
 - Free public helper functions as the primary DX
 - Path / `add_local_dir` instead of uv-native Image install
 - Substituting export/signature tests for security and race/idempotency tests
 - Admit-all repositories / empty `repositories` on `Runner.create` or `objects.create`
+
+## Fork differences
+
+This fork uses a webhook-to-launcher flow. The webhook Function mounts only
+`WEBHOOK_SECRET`; it verifies HMAC, applies repository/label admission, claims
+the delivery, and spawns a launcher Function call. It returns HTTP 202 with the
+FunctionCall ID. The launcher alone mounts `GITHUB_TOKEN` (PAT permissions:
+Administration read/write and Actions read), mints JIT config, then passes it
+to `Job.create(jit_config=...)` over Sandbox stdin. Direct `Job.create` takes a
+single-use JIT config and no GitHub token.
+
+Launcher-managed jobs use Modal's native Function queue with
+`max_containers=max_concurrent` as a hard cap. This does not constrain direct
+`Job.create`; `has_capacity` remains soft reporting only, and capacity does not
+cause HTTP 503. Cancellation cancels the launcher FunctionCall and terminates
+the associated Sandbox. The JIT config appears in the runner process argv, and
+an infrastructure hard crash can escape cleanup. GitHub queues jobs for up to
+24 hours and does not automatically redeliver them after that. First consumer
+Mirasub (`Netspot_Services`) defaults to `max_concurrent=2`, `cpu=2`,
+`memory=4096`, CPU only.
 
 ## Workspace
 
