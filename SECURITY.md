@@ -18,34 +18,50 @@ Admission is fail-closed: repository must be in `repositories`, pool labels must
 
 ## Secrets
 
-Use **two** named Modal Secrets:
+Use separate named Modal Secrets:
 
-1. **`github_secret`** — `GITHUB_TOKEN` only — mounted on Job Sandboxes
-2. **`webhook_secret`** — `WEBHOOK_SECRET` only — mounted on the webhook Function
+1. **`webhook_secret`** — `WEBHOOK_SECRET` only — mounted on the webhook Function
+2. **`github_secret`** — `GITHUB_TOKEN` only — mounted on the launcher Function
 
-Never put both keys in one Secret. Workflow code on a Job can read every env key Modal mounts. If `WEBHOOK_SECRET` is present in a Job, a hostile workflow can forge control-plane requests.
-
-Prefer a fine-scoped GitHub App or PAT limited to runner JIT / admin on the allowlisted repos.
+The webhook verifies HMAC, performs admission, claims the delivery, and starts
+a launcher call; it does not hold the GitHub credential. The launcher mints JIT
+configuration and sends it to the Sandbox over stdin. Use a PAT with
+Administration read/write and Actions read on the allowlisted repos. Never
+mount either secret in workflow Sandboxes. Direct `Job.create` takes a
+single-use `jit_config` via stdin and requires no GitHub token.
 
 ## Public webhook URL
 
-`Runner.create` registers a public `@modal.asgi_app` Function so GitHub can POST. Auth for `/github` is HMAC only. `GET /health` is public and reports name and concurrency counts. Cold-start requests **queue** (Function inputs); they are not rejected with 503 the way Modal Servers reject zero→one traffic.
+`Runner.create` registers a public `@modal.asgi_app` Function so GitHub can POST. Auth for `/github` is HMAC only. The webhook validates/admit/claims, then enqueues a launcher Function call and returns HTTP 202 with its FunctionCall ID. `GET /health` is public and reports name and concurrency counts. Launcher-managed jobs use the native Function queue; `max_containers=max_concurrent` is a hard cap for those launches only. Direct `Job.create` bypasses it. `has_capacity` is soft reporting, not a reservation, and capacity does not produce HTTP 503. GitHub can queue a self-hosted job for up to 24 hours and does not automatically redeliver failed webhooks.
 
 ## Shared `/cache`
 
 `cache=True` mounts one Volume at `/cache` for all jobs in the pool. Same-pool jobs can read/write each other’s cache. Default is `cache=False`. This is not the GitHub Actions `actions/cache` service.
 
-## Soft capacity
+## Capacity and cancellation
 
-`max_concurrent` is a soft list-then-create check. Concurrent creators can overshoot. Treat it as cost guidance, not a hard reservation.
+The launcher Function's native `max_containers=max_concurrent` limits
+launcher-managed jobs; direct `Job.create` is not subject to that cap.
+`has_capacity` is a soft list-based report only and is not a reservation.
+The launcher checks for matching queued jobs across a bounded set of repository
+runs before minting JIT. Cancellation is handled by GitHub; the webhook does not
+cancel a launcher or terminate a Sandbox by triggering job ID. A runner that
+gets no assignment can remain idle until its Sandbox timeout. An infrastructure
+hard crash can escape cleanup.
+
+JIT config is sent to the runner via stdin, but the runner process receives it
+in argv (`--jitconfig`); treat process-level argv/log access as sensitive.
 
 ## Delivery bind
 
-After a Job Sandbox is created, the control plane binds `object_id` onto the delivery claim before HTTP 200. Pending claims **with** `object_id` are never TTL-reclaimed. If bind fails, the Job is terminated when possible; the claim is released only after a confirmed terminate. Otherwise the claim is left in place and GitHub receives HTTP 503. Redeploying `Runner.create` overwrites Runner meta (last deploy wins).
+The webhook claims the delivery before launching and returns HTTP 202 with the launcher FunctionCall ID. Claims are not a guarantee of GitHub redelivery: queued jobs can expire after 24 hours, and GitHub does not automatically redeliver them. Redeploying `Runner.create` overwrites Runner meta (last deploy wins).
 
 ## Fork PRs and untrusted workflows
 
-Self-hosted runners execute workflow steps with access to the Job environment (including `GITHUB_TOKEN`). Treat fork PRs and untrusted workflows as hostile. Prefer private repos, trusted branches, and unique `runs-on` pins (`job-${{ github.run_id }}-${{ github.job }}`).
+Self-hosted runners execute workflow steps with access to the Job environment. The launcher-held `GITHUB_TOKEN` is not mounted in the Job, but the runner receives its single-use JIT config in argv. Treat fork PRs and untrusted workflows as hostile. Prefer private repos, trusted branches, and unique `runs-on` pins (`job-${{ github.run_id }}-${{ github.job }}`).
+
+First consumer Mirasub (`Netspot_Services`) uses `max_concurrent=2`, `cpu=2`,
+`memory=4096`, CPU only.
 
 ## Reporting issues
 

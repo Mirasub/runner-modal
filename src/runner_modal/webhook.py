@@ -15,9 +15,11 @@ from typing import Literal, Self
 import modal
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from runner_modal.exceptions import AuthError, ConcurrencyLimitError
+from runner_modal.entrypoint import JobSpec
+from runner_modal.exceptions import AuthError
+from runner_modal.meta import LAUNCH_FUNCTION
 from runner_modal.runner import Runner
 
 PENDING_TTL_SECONDS = 15 * 60
@@ -36,23 +38,32 @@ def webhook() -> FastAPI:
 
 
 class DeliveryRecord(BaseModel):
-    status: Literal["pending", "done"]
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["pending", "spawning", "done"]
     ts: float
     object_id: str | None = None
 
 
 class Repository(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     full_name: str
 
 
 class WorkflowJob(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     id: int
     run_id: int = 0
+    conclusion: str | None = None
     labels: list[str] = Field(default_factory=list)
 
 
 class WorkflowJobEvent(BaseModel):
     """GitHub ``workflow_job`` event; construct via ``from_request`` (HMAC first)."""
+
+    model_config = ConfigDict(frozen=True)
 
     action: str
     workflow_job: WorkflowJob
@@ -117,6 +128,8 @@ class WorkflowJobEvent(BaseModel):
             payload = values[0].encode()
 
         event = cls.model_validate_json(payload)
+        if event.action == "completed" and event.workflow_job.conclusion == "cancelled":
+            event = event.model_copy(update={"action": "cancelled"})
         if event.action not in ("queued", "cancelled"):
             return None
 
@@ -124,6 +137,8 @@ class WorkflowJobEvent(BaseModel):
 
 
 class HealthResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     # HTTP 200 is success; no ``ok: bool`` field.
     runner: str
     labels: list[str]
@@ -133,6 +148,8 @@ class HealthResponse(BaseModel):
 
 
 class JobAccepted(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     object_id: str
     name: str | None = None
 
@@ -140,7 +157,7 @@ class JobAccepted(BaseModel):
 class DeliveryStore:
     """Delivery-ID idempotency (Modal Dict).
 
-    Claim before create; pending rows with ``object_id`` are never TTL-reclaimed.
+    Claim before spawn; spawning or bound rows are never TTL-reclaimed.
     """
 
     def __init__(self, runner_name: str) -> None:
@@ -162,7 +179,7 @@ class DeliveryStore:
         """Claim ``delivery_id``. Returns ``None`` if this caller won.
 
         Existing keys return the stored record. Stale pending without
-        ``object_id`` is overwritten in place. Rows with ``object_id`` are
+        ``object_id`` is overwritten in place. Spawning or bound rows are
         never reclaimed.
         """
         existing = self.get(delivery_id)
@@ -187,6 +204,12 @@ class DeliveryStore:
         if written:
             return None
         return self.get(delivery_id)
+
+    def start_spawn(self, delivery_id: str) -> None:
+        # Once spawn can have side effects, an unbound claim must not age out.
+        self.store[delivery_id] = DeliveryRecord(
+            status="spawning", ts=time.time()
+        ).model_dump(mode="json")
 
     def bind(self, delivery_id: str, object_id: str) -> None:
         self.store[delivery_id] = DeliveryRecord(
@@ -244,7 +267,7 @@ class WebhookApp:
 
     def accept(self, body: JobAccepted, *, outcome: str = "accepted") -> JSONResponse:
         return JSONResponse(
-            status_code=status.HTTP_200_OK,
+            status_code=status.HTTP_202_ACCEPTED,
             content=body.model_dump(mode="json"),
             headers=self.outcome(outcome),
         )
@@ -308,16 +331,6 @@ class WebhookApp:
             return self.ignore(reason)
 
         if event.action == "cancelled":
-            runner.hydrate()
-            app_name = runner.meta.app_name
-            if app_name:
-                with contextlib.suppress(LookupError, modal.exception.NotFoundError):
-                    Runner.Job.from_name(
-                        app_name,
-                        f"job-{event.job_id}",
-                        environment_name=runner.environment_name,
-                        client=runner.client,
-                    ).terminate()
             log.info(
                 "webhook cancelled runner=%s delivery=%s job_id=%s",
                 self.runner_name,
@@ -349,65 +362,37 @@ class WebhookApp:
 
         job_name = f"job-{event.job_id}"
         try:
-            job = Runner.Job.create(
-                runner,
-                app=runner.job_app(),
-                repository=event.repo,
-                labels=event.labels,
-                name=job_name,
-                github_secret=runner.github_secret(),
-            )
-        except LookupError as e:
-            self.deliveries.release(event.delivery_id)
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
-            ) from e
-        except ConcurrencyLimitError as e:
-            self.deliveries.release(event.delivery_id)
-            log.info(
-                "webhook capacity runner=%s delivery=%s",
-                self.runner_name,
-                event.delivery_id,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(e),
-                headers=self.outcome("capacity"),
-            ) from e
-        except modal.exception.AlreadyExistsError:
             runner.hydrate()
-            app_name = runner.meta.app_name
-            if not app_name:
-                self.deliveries.release(event.delivery_id)
-                raise
-            try:
-                job = Runner.Job.from_name(
-                    app_name,
-                    job_name,
-                    environment_name=runner.environment_name,
-                    client=runner.client,
-                )
-            except (LookupError, modal.exception.NotFoundError):
-                self.deliveries.release(event.delivery_id)
-                raise
+            if not runner.meta.app_name:
+                raise LookupError(f"Runner {runner.name!r} is not deployed")
+            spec = JobSpec(
+                repository=event.repo,
+                labels=list(dict.fromkeys([*event.labels, *runner.meta.labels])),
+                runner_name=job_name,
+                runner_group_id=runner.meta.runner_group_id,
+                github_enterprise_domain=runner.meta.github_enterprise_domain,
+            )
+            launcher = modal.Function.from_name(
+                runner.meta.app_name,
+                LAUNCH_FUNCTION,
+                environment_name=runner.environment_name,
+                client=runner.client,
+            )
+            launcher.hydrate()
+            self.deliveries.start_spawn(event.delivery_id)
         except Exception:
             self.deliveries.release(event.delivery_id)
             raise
 
+        # An RPC failure can leave submission ambiguous; keep the claim fenced.
+        call = launcher.spawn(spec)
         try:
-            self.deliveries.bind(event.delivery_id, job.object_id)
+            self.deliveries.bind(event.delivery_id, call.object_id)
         except Exception:
-            terminated = False
-            with contextlib.suppress(Exception):
-                job.terminate()
-                terminated = True
-            if terminated:
-                self.deliveries.release(event.delivery_id)
-            log.info(
-                "webhook bind_failed runner=%s delivery=%s terminated=%s",
+            log.exception(
+                "webhook bind_failed runner=%s delivery=%s",
                 self.runner_name,
                 event.delivery_id,
-                terminated,
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -415,17 +400,5 @@ class WebhookApp:
                 headers=self.outcome("bind_failed"),
             ) from None
         with contextlib.suppress(Exception):
-            self.deliveries.mark_done(event.delivery_id, job.object_id)
-        log.info(
-            "webhook accepted runner=%s delivery=%s repo=%s object_id=%s",
-            self.runner_name,
-            event.delivery_id,
-            event.repo,
-            job.object_id,
-        )
-        return self.accept(
-            JobAccepted(
-                object_id=job.object_id,
-                name=job_name,
-            )
-        )
+            self.deliveries.mark_done(event.delivery_id, call.object_id)
+        return self.accept(JobAccepted(object_id=call.object_id, name=job_name))

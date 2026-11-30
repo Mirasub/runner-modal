@@ -8,13 +8,14 @@ META_KEY = "runner"
 KIND_TAG = "runner_modal"
 JOB_KIND = "runner"
 POOL_TAG = "runner_pool"
-DEFAULT_RUNNER_VERSION = "2.336.0"
+DEFAULT_RUNNER_VERSION = "2.338.2"
 # Upstream actions-runner-linux-x64 tarball digest for DEFAULT_RUNNER_VERSION.
 DEFAULT_RUNNER_SHA256 = (
-    "04cf0be1aff4c3ec3554466c39124ca250e3effd8873bb7e8d68535aa9505d5d"
+    "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 )
 JOB_MODULE = "runner_modal.entrypoint"
 WEBHOOK_FUNCTION = "webhook"
+LAUNCH_FUNCTION = "launch"
 PACKAGE_VERSION = "0.1.0"
 # Documented install pin for operators (`uv add …`). Image builds install
 # runtime deps from PyPI and bake local ``runner_modal`` via
@@ -41,6 +42,7 @@ class RunnerMeta(BaseModel):
     name: str
     labels: list[str] = Field(default_factory=list)
     repositories: list[str] = Field(default_factory=list)
+    # Hard cap on concurrent webhook launcher inputs; direct Job.create bypasses it.
     max_concurrent: int | None = None
     cache: bool = False
     app_name: str | None = None

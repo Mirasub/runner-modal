@@ -14,6 +14,7 @@ from runner_modal import Runner
 REPO = "modal-projects/runner-modal"
 
 app = modal.App("runner-modal-ci-app")
+# The launcher token needs Administration: write and Actions: read on REPO.
 github = modal.Secret.from_name("github-token", required_keys=["GITHUB_TOKEN"])
 webhook = modal.Secret.from_name("github-webhook", required_keys=["WEBHOOK_SECRET"])
 

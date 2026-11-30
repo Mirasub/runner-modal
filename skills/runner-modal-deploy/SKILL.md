@@ -19,11 +19,17 @@ invent a second resource profile on the same App.
 
 - Pin with `uv add git+https://github.com/modal-projects/runner-modal.git@v0.1.0`.
   Deploy from a checkout so Images can `add_local_python_source("runner_modal")`.
-- Two named Secrets, never one: `github-token` (`GITHUB_TOKEN`, Jobs only)
-  and `github-webhook` (`WEBHOOK_SECRET`, webhook Function only).
+- Separate secrets: `github-webhook` (`WEBHOOK_SECRET`, webhook Function only)
+  and `github-token` (`GITHUB_TOKEN`, launcher Function only). Give the PAT
+  Administration read/write and Actions read on allowlisted repos. The webhook
+  does HMAC, admission, claim, and launcher spawn; it returns HTTP 202 with
+  the launcher FunctionCall ID.
 - One `Runner.create` per `modal.App` = one resource profile. GPU is a
   separate App. `repositories` required. Labels must include `self-hosted`.
 - `cpu` / `memory` / `gpu` are Job defaults, not webhook Function size.
+- Launcher jobs use the native Function queue with
+  `max_containers=max_concurrent` as a hard cap; direct `Job.create` bypasses
+  it. `has_capacity` is soft reporting only. Capacity does not cause HTTP 503.
 - Do not use a Modal Server for the webhook (503 on zero→one). Inputs queue.
 - Redeploy overwrites Runner meta (last deploy wins).
 
@@ -43,4 +49,13 @@ curl -sS "$URL/health"
 Teardown: `Runner.objects.delete(name)`, then `modal app stop` and remove
 the GitHub webhook. JIT runner rows exist only while a Job runs.
 
-`max_concurrent` is soft (list-then-create), not a lock.
+Direct `Runner.Job.create` accepts a single-use `jit_config` via stdin and
+needs no GitHub token. Launcher-managed jobs mint JIT with their token and
+pass it via stdin after a bounded check for matching queued jobs in the
+repository. Cancellation returns HTTP 204 without stopping launches or Sandboxes.
+An unassigned runner can idle until its Sandbox timeout. JIT appears in runner argv; infrastructure
+hard crashes can escape cleanup. GitHub queues jobs for up to 24 hours and
+does not automatically redeliver after expiry.
+
+First consumer Mirasub (`Netspot_Services`) defaults to `max_concurrent=2`,
+`cpu=2`, `memory=4096`, CPU only.

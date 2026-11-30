@@ -13,7 +13,7 @@ description: >-
 |---------|--------|
 | HTTP 401 | Webhook secret ≠ Modal `WEBHOOK_SECRET` |
 | HTTP 204 + `X-Runner-Modal-Reason` | Admit miss (below) |
-| HTTP 503 | Soft `max_concurrent`, or delivery in flight |
+| HTTP 503 | Delivery in progress or FunctionCall binding failed; inspect webhook/launcher logs, not capacity |
 | Queued forever | Sandbox logs; `GET /health`; Function URL, not a Server |
 | Matrix collision | Two legs share the same pin |
 | Webhook never hits Modal | Events ≠ **Workflow jobs**; URL missing `/github` |
@@ -25,5 +25,24 @@ Admit reasons: `repository_mismatch`, `missing_self_hosted`,
 curl -sS "$URL/health"
 ```
 
-Webhook Function logs: `modal app logs <app-name>`. JIT / boot: Sandbox
-logs. Do not switch the webhook to a Modal Server to “fix” 503.
+Webhook Function mounts only `WEBHOOK_SECRET`; launcher Function alone holds
+`GITHUB_TOKEN` (PAT: Administration read/write and Actions read). The webhook
+returns HTTP 202 with launcher FunctionCall ID after HMAC, admission, claim,
+and spawn. Launcher uses the native queue; `max_containers=max_concurrent`
+is a hard cap for launcher-managed jobs only. Direct `Job.create` bypasses it;
+`has_capacity` is only soft reporting.
+
+Webhook/launcher logs: `modal app logs <app-name>`. JIT / boot: Sandbox logs.
+Cancellation returns HTTP 204 without stopping a launcher or Sandbox; GitHub
+handles the assigned job. The launcher checks a bounded set of queued and
+in-progress repository runs for matching queued jobs before minting JIT. A runner
+that loses the assignment race can stay idle until its Sandbox timeout.
+JIT config is passed by stdin but visible in runner argv; infrastructure hard
+crashes can escape cleanup. GitHub jobs may queue up to 24 hours and are not
+automatically redelivered after expiry. First consumer Mirasub
+(`Netspot_Services`) defaults to `max_concurrent=2`, `cpu=2`, `memory=4096`,
+CPU only. Do not switch the webhook to a Modal Server to “fix” 503.
+
+If submission or binding failed and a delivery stays busy, check Modal and
+GitHub before rerunning the workflow. The delivery is intentionally not
+reclaimed after an ambiguous submission, to avoid launching it twice.

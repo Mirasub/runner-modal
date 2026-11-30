@@ -15,6 +15,7 @@ import modal
 from runner_modal import Runner
 
 app = modal.App("runner-modal-basic")
+# The launcher token needs repository Administration: write and Actions: read.
 github = modal.Secret.from_name("github-token", required_keys=["GITHUB_TOKEN"])
 webhook = modal.Secret.from_name("github-webhook", required_keys=["WEBHOOK_SECRET"])
 

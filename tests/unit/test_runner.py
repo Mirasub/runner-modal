@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
+import httpx
 import pytest
 
 import runner_modal
 from runner_modal import Runner
 from runner_modal.entrypoint import JOB_SPEC_ENV, JobSpec
-from runner_modal.exceptions import ConcurrencyLimitError
 from runner_modal.meta import JOB_KIND, JOB_MODULE, KIND_TAG, POOL_TAG
 
 POOL = ["self-hosted", "modal"]
@@ -37,24 +37,6 @@ def test_public_surface_is_runner_and_errors_only() -> None:
         assert name not in vars(runner_modal)
 
 
-def test_job_create_raises_when_at_soft_capacity() -> None:
-    runner = Runner.from_name(
-        "full",
-        create_if_missing=True,
-        max_concurrent=1,
-        labels=POOL,
-        repositories=[REPO],
-    )
-    with (
-        patch.object(runner, "hydrate"),
-        patch.object(runner, "has_capacity", return_value=False),
-        pytest.raises(ConcurrencyLimitError, match="max_concurrent"),
-    ):
-        Runner.Job.create(
-            runner, repository=REPO, labels=POOL, github_secret=MagicMock()
-        )
-
-
 def test_job_create_rejects_when_not_admitted() -> None:
     runner = Runner.from_name(
         "p",
@@ -70,7 +52,7 @@ def test_job_create_rejects_when_not_admitted() -> None:
             runner,
             repository="other/repo",
             labels=POOL,
-            github_secret=MagicMock(),
+            jit_config="JIT",
         )
 
 
@@ -97,18 +79,17 @@ def test_url_none_when_undeployed() -> None:
         assert runner.url is None
 
 
-def test_job_create_passes_github_secret_and_job_spec() -> None:
+def test_job_create_passes_jit_only_via_stdin() -> None:
     fake_sb = MagicMock()
     fake_sb.object_id = "sb-test"
     runner = Runner.from_name(
         "p", create_if_missing=True, labels=POOL, repositories=[REPO]
     )
     runner.meta = runner.meta.model_copy(update={"job_image_name": "p-job"})
-    gh = MagicMock()
 
     with (
         patch.object(runner, "hydrate"),
-        patch.object(runner, "has_capacity", return_value=True),
+        patch.object(runner, "has_capacity", return_value=False) as capacity,
         patch(
             "runner_modal.runner.modal.Sandbox.create", return_value=fake_sb
         ) as create,
@@ -118,14 +99,21 @@ def test_job_create_passes_github_secret_and_job_spec() -> None:
             runner,
             repository=REPO,
             labels=["job-1"],
-            github_secret=gh,
+            jit_config="fake-jit-config",
             cpu=2.0,
         )
         assert job.object_id == "sb-test"
         assert create.call_args.args[:3] == ("python", "-m", JOB_MODULE)
         kwargs = create.call_args.kwargs
-        assert kwargs["secrets"][0] is gh
-        assert "MODAL_RUNNER_JIT" not in (kwargs.get("env") or {})
+        capacity.assert_not_called()
+        assert not kwargs["secrets"]
+        assert "GITHUB_TOKEN" not in kwargs["env"]
+        assert "fake-jit-config" not in repr(kwargs["env"])
+        assert fake_sb.stdin.method_calls == [
+            call.write(b"fake-jit-config"),
+            call.write_eof(),
+            call.drain(),
+        ]
         spec = JobSpec.model_validate_json(kwargs["env"][JOB_SPEC_ENV])
         assert spec.repository == REPO
         assert "modal" in spec.labels and "job-1" in spec.labels
@@ -151,9 +139,7 @@ def test_job_create_uses_meta_resource_defaults_when_omitted() -> None:
         ) as create,
         patch("runner_modal.runner.modal.Image.from_name", return_value=MagicMock()),
     ):
-        Runner.Job.create(
-            runner, repository=REPO, labels=["job-1"], github_secret=MagicMock()
-        )
+        Runner.Job.create(runner, repository=REPO, labels=["job-1"], jit_config="JIT")
         assert create.call_args.kwargs["gpu"] == "T4"
         assert create.call_args.kwargs["cpu"] == 4.0
         assert create.call_args.kwargs["memory"] == 8192
@@ -180,7 +166,7 @@ def test_job_create_explicit_gpu_overrides_meta_default() -> None:
             runner,
             repository=REPO,
             labels=["job-1"],
-            github_secret=MagicMock(),
+            jit_config="JIT",
             gpu="A100",
         )
         assert create.call_args.kwargs["gpu"] == "A100"
@@ -200,13 +186,11 @@ def test_job_create_without_named_image_builds_default() -> None:
         patch("runner_modal.runner.modal.Sandbox.create", return_value=fake_sb),
         patch.object(Runner, "default_image", return_value=recipe) as default_image,
     ):
-        Runner.Job.create(
-            runner, repository=REPO, labels=["job-1"], github_secret=MagicMock()
-        )
+        Runner.Job.create(runner, repository=REPO, labels=["job-1"], jit_config="JIT")
         default_image.assert_called_once()
 
 
-def test_runner_create_publishes_job_image_and_mounts_webhook_secret_only() -> None:
+def test_runner_create_publishes_job_image_and_separates_function_secrets() -> None:
     app = MagicMock()
     app.name = "acme-ci"
     github = MagicMock()
@@ -244,6 +228,7 @@ def test_runner_create_publishes_job_image_and_mounts_webhook_secret_only() -> N
             labels=["self-hosted", "modal", "acme"],
             cpu=2.0,
             gpu="T4",
+            max_concurrent=2,
         )
         assert out is runner_handle
         built.publish.assert_called_once_with(
@@ -257,12 +242,72 @@ def test_runner_create_publishes_job_image_and_mounts_webhook_secret_only() -> N
         assert runner_handle.meta.cpu == 2.0
         assert runner_handle.meta.gpu == "T4"
         persist.assert_called_once()
-        assert register.call_args.kwargs["secrets"] == [webhook]
-        assert register.call_args.kwargs["name"] == "webhook"
-        assert "gpu" not in register.call_args.kwargs
-        assert "cpu" not in register.call_args.kwargs
-        assert register.call_args.kwargs["min_containers"] == 0
-        assert register.call_args.kwargs["buffer_containers"] == 1
+        functions = {
+            registration.kwargs["name"]: registration.kwargs
+            for registration in register.call_args_list
+        }
+        assert functions.keys() == {"webhook", "launch"}
+        assert functions["webhook"]["secrets"] == [webhook]
+        assert "gpu" not in functions["webhook"]
+        assert "cpu" not in functions["webhook"]
+        assert functions["webhook"]["min_containers"] == 0
+        assert functions["webhook"]["buffer_containers"] == 1
+        assert functions["launch"]["secrets"] == [github]
+        assert functions["launch"]["max_containers"] == 2
+        assert functions["launch"]["retries"] == 0
+        assert functions["launch"]["timeout"] > 3600
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_launch_checks_pool_demand_even_when_triggering_job_completed(
+    monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    from runner_modal.runner import launch
+
+    monkeypatch.setenv("RUNNER_MODAL_NAME", "pool")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    runner = MagicMock()
+    runner.name = "pool"
+    spec = JobSpec(repository=REPO, labels=POOL, runner_name="job-123")
+    job = MagicMock()
+    job.wait.side_effect = RuntimeError("wait failed")
+    with (
+        patch.object(Runner, "from_name", return_value=runner),
+        patch(
+            "runner_modal.entrypoint.httpx.get",
+            side_effect=lambda url, **kwargs: httpx.Response(
+                200,
+                request=httpx.Request("GET", url),
+                json=(
+                    {"workflow_runs": [{"id": 1}]}
+                    if url.endswith("/runs")
+                    else {
+                        "status": "completed",
+                        "jobs": [
+                            {"id": 123, "status": "completed", "labels": POOL},
+                            {
+                                "id": 456,
+                                "status": "queued",
+                                "labels": [*POOL, "extra"] if queued else ["other"],
+                            },
+                        ],
+                    }
+                ),
+            ),
+        ),
+        patch.object(JobSpec, "mint_jitconfig", return_value="jit") as mint,
+        patch.object(Runner.Job, "create", return_value=job) as create,
+    ):
+        if queued:
+            with pytest.raises(RuntimeError, match="wait failed"):
+                launch(spec)
+            assert create.call_args.kwargs["jit_config"] == "jit"
+            job.wait.assert_called_once_with()
+            job.terminate.assert_called_once_with()
+        else:
+            launch(spec)
+            mint.assert_not_called()
+            create.assert_not_called()
 
 
 def test_runner_create_rejects_empty_labels_and_repositories() -> None:
@@ -335,7 +380,7 @@ def test_job_create_docker_sets_vm_runtime() -> None:
             runner,
             repository=REPO,
             labels=["job-1"],
-            github_secret=MagicMock(),
+            jit_config="JIT",
             experimental_options={"vm_runtime": True},
         )
         assert create.call_args.kwargs["experimental_options"]["vm_runtime"] is True
