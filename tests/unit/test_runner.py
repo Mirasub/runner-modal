@@ -190,7 +190,10 @@ def test_job_create_without_named_image_builds_default() -> None:
         default_image.assert_called_once()
 
 
-def test_runner_create_publishes_job_image_and_separates_function_secrets() -> None:
+@pytest.mark.parametrize("custom_image", [False, True], ids=["default", "custom"])
+def test_runner_create_publishes_job_image_and_separates_function_secrets(
+    custom_image: bool,
+) -> None:
     app = MagicMock()
     app.name = "acme-ci"
     github = MagicMock()
@@ -206,7 +209,7 @@ def test_runner_create_publishes_job_image_and_separates_function_secrets() -> N
         patch.object(Runner, "from_name", return_value=runner_handle),
         patch.object(runner_handle, "hydrate"),
         patch.object(runner_handle, "persist_meta") as persist,
-        patch.object(Runner, "default_image", return_value=recipe),
+        patch.object(Runner, "default_image", return_value=recipe) as default_image,
         patch.object(Runner, "control_plane_image", return_value=MagicMock()),
         patch("runner_modal.runner.modal.App.lookup", return_value=MagicMock()),
         patch(
@@ -229,7 +232,12 @@ def test_runner_create_publishes_job_image_and_separates_function_secrets() -> N
             cpu=2.0,
             gpu="T4",
             max_concurrent=2,
+            **({"job_image": recipe} if custom_image else {}),
         )
+        if custom_image:
+            default_image.assert_not_called()
+        else:
+            default_image.assert_called_once_with()
         assert out is runner_handle
         built.publish.assert_called_once_with(
             "acme-job", environment_name=None, client=None

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `Runner.create(job_image=...)` accepts a custom Job recipe and publishes it as `{name}-job` instead of building the default recipe.
+- Netspot Jobs use Ubuntu 24.04 with `jq` and a writable tool-cache location for `actions/setup-python`.
+
 ## 0.1.0
 
 ### Breaking
