@@ -1,0 +1,31 @@
+README.md
+  s_5532c4ee5792a7::t_84038269faa5d7 130-136
+skills/runner-modal-images/SKILL.md
+  s_5532c4ee5792a7::t_62724d82abe1e4 19-24
+src/runner_modal/runner.py
+  s_5532c4ee5792a7::t_f03d50bef1a4ec 505-506,566-568
+  s_5532c4ee5792a7::t_19dd1083a7a714 492,504,564-565
+CHANGELOG.md
+  s_5532c4ee5792a7::t_5932d9164c0cba 3-7
+tests/unit/test_runner.py
+  s_5532c4ee5792a7::t_c3dd09db7b4f08 193-196,212,235,237-240
+deploy/netspot.py
+  s_5532c4ee5792a7::t_35d08de0a0b7bf 19,31-33,41-56,59
+  s_5532c4ee5792a7::t_d863797af1c2c5 34-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8d1d76c7930ff5ab061b2eb09859adf8895f8dee",
+  "prompts": {},
+  "sessions": {
+    "s_5532c4ee5792a7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22eb7-4d06-7190-910e-8357d3072362",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
