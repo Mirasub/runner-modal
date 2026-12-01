@@ -1,0 +1,19 @@
+deploy/netspot.py
+  s_1fd8418e63275a::t_ff13cd08c58138 52-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cb52f7bcdc95277391cf29e0a75d81e3060cad7f",
+  "prompts": {},
+  "sessions": {
+    "s_1fd8418e63275a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22ef7-84cd-70a3-bd6f-9823386d0dd5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
