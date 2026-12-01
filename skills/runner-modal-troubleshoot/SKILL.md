@@ -48,3 +48,48 @@ CPU only. Do not switch the webhook to a Modal Server to “fix” 503.
 If submission or binding failed and a delivery stays busy, check Modal and
 GitHub before rerunning the workflow. The delivery is intentionally not
 reclaimed after an ambiguous submission, to avoid launching it twice.
+
+## Isolated reconciler live check
+
+1. Create a disposable GitHub repository, repo-scoped PAT (Actions read and
+   Administration read/write), webhook secret, and separate Modal App and pool.
+   Copy `examples/basic/app.py`; use only the disposable repository, distinct
+   App/pool/secret names, labels `self-hosted`, `modal`, `reconcile-proof`, and
+   `max_concurrent=2`. Deploy it in a test environment. Do not reuse the
+   Netspot App, repository, secrets, webhook, or runner labels.
+2. Commit `.github/workflows/proof.yml` with the following content:
+
+   ```yaml
+   name: Reconcile proof
+   on:
+     workflow_dispatch:
+       inputs:
+         jobs:
+           description: JSON job IDs
+           default: '[1]'
+   jobs:
+     proof:
+       strategy:
+         fail-fast: false
+         matrix:
+           id: ${{ fromJSON(inputs.jobs) }}
+       runs-on: [self-hosted, modal, reconcile-proof]
+       steps:
+         - run: sleep 60
+   ```
+
+3. Leave the test webhook unconfigured; dispatch with
+   `gh workflow run proof.yml -R OWNER/REPO -f 'jobs=[1]'`. This drops the
+   delivery without changing the App or adding a product hook. Watch
+   `modal app logs APP --env TEST_ENV`: the first scan seeing the job at least
+   90 seconds after its GitHub `created_at` should report `aged=1 launched=1`.
+   Verify the GitHub job then completes.
+4. Configure a JSON `workflow_job` webhook for the test App URL and test secret.
+   After the first run and its launcher finish, dispatch with
+   `gh workflow run proof.yml -R OWNER/REPO -f 'jobs=[1,2,3,4,5,6,7,8,9,10,11,12,13]'`.
+   Verify successful webhook deliveries, that no reconcile pass launches a
+   runner for the burst, no more than two launcher-managed Sandboxes are live
+   simultaneously, and all 13 jobs finish. Inspect launcher calls and Sandbox
+   history in the Modal dashboard alongside the reconcile logs.
+5. Stop the test App, remove the disposable webhook/Modal resources, and revoke
+   the disposable PAT.

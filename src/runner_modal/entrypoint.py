@@ -12,9 +12,10 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from tenacity import (
     retry,
     retry_if_exception,
@@ -54,6 +55,10 @@ class WorkflowJob(BaseModel):
 
     status: str
     labels: list[str]
+    id: int | None = None
+    created_at: AwareDatetime | None = None
+    runner_id: int | None = None
+    runner_name: str | None = None
 
 
 class WorkflowJobs(BaseModel):
@@ -89,6 +94,7 @@ class JobSpec(BaseModel):
     runner_name: str
     github_enterprise_domain: str | None = None
     use_docker: bool = False
+    queued_job_id: int | None = None
 
     def start(self, *, jit_config: str) -> None:
         if self.use_docker:
@@ -154,6 +160,23 @@ class JobSpec(BaseModel):
 
     def has_queued_job(self, *, token: str) -> bool:
         """Check bounded repository demand, not the triggering job's status."""
+        if self.queued_job_id is not None:
+            response = self.get_page(
+                f"{self.actions_url()}/jobs/{self.queued_job_id}",
+                self.headers(token),
+                {},
+            )
+            job = WorkflowJob.model_validate(response.json())
+            labels = {label.casefold() for label in job.labels}
+            return (
+                job.status == "queued"
+                and not job.runner_id
+                and not job.runner_name
+                and all(label.casefold() in labels for label in self.labels)
+            )
+        return any(job.status == "queued" for job in self.workflow_jobs(token=token))
+
+    def workflow_jobs(self, *, token: str) -> Iterator[WorkflowJob]:
         if not token:
             raise AuthError("token is required to check queued jobs")
         actions = self.actions_url()
@@ -177,19 +200,15 @@ class JobSpec(BaseModel):
                             headers,
                             {"filter": "latest", "per_page": 100, "page": job_page},
                         )
-                        if any(
-                            job.status == "queued"
-                            and labels.issubset(
+                        for job in WorkflowJobs.model_validate(jobs.json()).jobs:
+                            if labels.issubset(
                                 label.casefold() for label in job.labels
-                            )
-                            for job in WorkflowJobs.model_validate(jobs.json()).jobs
-                        ):
-                            return True
+                            ):
+                                yield job
                         if "next" not in jobs.links:
                             break
                 if "next" not in resp.links:
                     break
-        return False
 
     @staticmethod
     @retry_github
