@@ -1,0 +1,49 @@
+src/runner_modal/reconciler.py
+  s_569f2d341cf397::t_a37a2ee7f12833 63
+  s_569f2d341cf397::t_61470a6f4f3ff2 27,32-33
+  s_569f2d341cf397::t_236855c70713b1 12-15
+  s_569f2d341cf397::t_75dfa9ce786b87 1-10,18-26,28-31,34-62,64-129
+  s_569f2d341cf397::t_569ab1608e1a51 11,16-17,130-135
+src/runner_modal/meta.py
+  s_569f2d341cf397::t_e6c7bb03785f96 11
+README.md
+  s_569f2d341cf397::t_fa59830395effa 49-51,132-143
+skills/runner-modal-troubleshoot/SKILL.md
+  s_569f2d341cf397::t_7cb3acdfaa9407 51-95
+AGENTS.md
+  s_569f2d341cf397::t_a933eb79e9fbde 31,95-97
+src/runner_modal/entrypoint.py
+  s_569f2d341cf397::t_ad74b2133664c2 15,96,162-173
+  s_569f2d341cf397::t_392a5cd9c18447 58-60,174-178,202-203,205-206
+tests/unit/test_reconciler.py
+  s_569f2d341cf397::t_898a208af1eccf 40-41
+  s_569f2d341cf397::t_781f1acbd4c905 22-29
+  s_569f2d341cf397::t_59c476ed9bac47 1-7,30-39,42-65
+  s_569f2d341cf397::t_e6dd03be714646 8-10,19-21
+  s_569f2d341cf397::t_8c083f5ccb828c 11-18
+tests/unit/test_runner.py
+  s_569f2d341cf397::t_02452358b558ec 8
+  s_569f2d341cf397::t_30928137f1392d 331-356
+  s_569f2d341cf397::t_24103db06d6ca7 258-260,311-313
+CHANGELOG.md
+  s_569f2d341cf397::t_25213c9df8e7e8 5-6
+src/runner_modal/runner.py
+  s_569f2d341cf397::t_8f6bb80c0e7008 666,893-894,897-900
+  s_569f2d341cf397::t_d74b99ba99c150 28,662-665,667-672,892,895-896,901-905,908-920
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "01f1f091dae856bbca426bfd7dd86d14b063aa87",
+  "prompts": {},
+  "sessions": {
+    "s_569f2d341cf397": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22f66-caf2-7442-aa34-082e94dbf7ee",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
