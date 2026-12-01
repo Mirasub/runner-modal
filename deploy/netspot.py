@@ -16,6 +16,7 @@ from __future__ import annotations
 import modal
 
 from runner_modal import Runner
+from runner_modal.meta import JOB_DEPS
 
 ENV = "github-runners"
 
@@ -27,8 +28,35 @@ webhook = modal.Secret.from_name(
     "github-webhook", required_keys=["WEBHOOK_SECRET"], environment_name=ENV
 )
 
+# setup-python's downloadable Linux toolchains are built for Ubuntu.
+job_image = Runner.install_actions_runner(
+    modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
+    .env(
+        {
+            "DEBIAN_FRONTEND": "noninteractive",
+            "RUNNER_ALLOW_RUNASROOT": "1",
+            "RUNNER_TOOL_CACHE": "/opt/hostedtoolcache",
+        }
+    )
+    .apt_install(
+        "curl",
+        "ca-certificates",
+        "git",
+        "libicu-dev",
+        "libssl3t64",
+        "liblttng-ust1t64",
+        "tar",
+        "unzip",
+        "zip",
+        "jq",
+    )
+    .uv_pip_install(*JOB_DEPS)
+    .add_local_python_source("runner_modal", copy=True)
+)
+
 Runner.create(
     app=app,
+    job_image=job_image,
     name="netspot",
     github_secret=github,
     webhook_secret=webhook,

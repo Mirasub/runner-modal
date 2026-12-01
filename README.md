@@ -127,6 +127,13 @@ infrastructure hard crash can escape cleanup. GitHub may queue a job for up to
 The first consumer, Mirasub (`Netspot_Services`), uses defaults
 `max_concurrent=2`, `cpu=2`, `memory=4096`, CPU only. See [SECURITY.md](SECURITY.md).
 
+Netspot uses an Ubuntu 24.04 Job image for `actions/setup-python` and includes
+`jq`. To customize a pool's Job image, pass `Runner.create(job_image=...)`;
+Runner publishes the recipe as `{name}-job`. This is separate from `image=`,
+which sets the webhook Function image. The Job recipe must install `JOB_DEPS`,
+bake in the `runner_modal` source, set `RUNNER_ALLOW_RUNASROOT=1`, and install
+the Actions runner with `Runner.install_actions_runner`.
+
 ## Imperative jobs
 
 ```python

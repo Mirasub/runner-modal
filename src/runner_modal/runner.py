@@ -489,6 +489,7 @@ class Runner:
         runner_group_id: int | None = None,
         github_enterprise_domain: str | None = None,
         # Job Sandbox defaults (not control-plane sizing).
+        job_image: modal.Image | None = None,
         gpu: str | None = None,
         cpu: float | None = None,
         memory: int | None = None,
@@ -500,6 +501,9 @@ class Runner:
         ``repositories`` and ``labels`` are required — webhook admission is fail-closed.
         ``max_concurrent`` caps launcher inputs; additional calls queue in Modal.
         ``cpu`` / ``memory`` / ``gpu`` are default Job Sandbox resources.
+        ``job_image`` replaces the recipe published as ``{name}-job``. Supply
+        the Job dependencies, runner_modal source, and an installed Actions runner,
+        and set ``RUNNER_ALLOW_RUNASROOT=1``.
         ``min_containers`` defaults to ``0``; ``buffer_containers`` defaults to ``1``.
         """
         if not RUNNER_NAME_RE.fullmatch(name):
@@ -557,7 +561,11 @@ class Runner:
             else dict(prior.experimental_options or {})
         )
         job_image_name = f"{name}-job"
-        recipe = cls.docker_image() if exp.get("vm_runtime") else cls.default_image()
+        recipe = job_image
+        if recipe is None:
+            recipe = (
+                cls.docker_image() if exp.get("vm_runtime") else cls.default_image()
+            )
         build_app = modal.App.lookup(
             app.name,
             create_if_missing=True,
