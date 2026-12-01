@@ -281,13 +281,15 @@ def test_launch_checks_pool_demand_even_when_triggering_job_completed(
     job.wait.side_effect = RuntimeError("wait failed")
     with (
         patch.object(Runner, "from_name", return_value=runner),
+        patch("time.sleep") as sleep,
         patch(
             "runner_modal.entrypoint.httpx.get",
+            # The first two run-list requests (queued and in-progress) see no runs.
             side_effect=lambda url, **kwargs: httpx.Response(
                 200,
                 request=httpx.Request("GET", url),
                 json=(
-                    {"workflow_runs": [{"id": 1}]}
+                    {"workflow_runs": [{"id": 1}] if sleep.called else []}
                     if url.endswith("/runs")
                     else {
                         "status": "completed",
@@ -312,8 +314,10 @@ def test_launch_checks_pool_demand_even_when_triggering_job_completed(
             assert create.call_args.kwargs["jit_config"] == "jit"
             job.wait.assert_called_once_with()
             job.terminate.assert_called_once_with()
+            assert sleep.call_count == 1
         else:
             launch(spec)
+            assert sleep.call_count == 3
             mint.assert_not_called()
             create.assert_not_called()
 

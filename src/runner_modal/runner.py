@@ -868,8 +868,16 @@ def launch(spec: JobSpec) -> None:
     """Hold one Modal Function slot for the lifetime of a webhook Sandbox."""
     runner = Runner.from_name(os.environ["RUNNER_MODAL_NAME"])
     token = os.environ["GITHUB_TOKEN"]
-    if not spec.has_queued_job(token=token):
-        return
+    # GitHub can deliver the webhook before the job is visible in its list APIs.
+    deadline = time.monotonic() + 45
+    for delay in (5, 10, 20, None):
+        if spec.has_queued_job(token=token):
+            break
+        if delay is None or time.monotonic() + delay >= deadline:
+            print(f"Skipping launch for {spec.repository}: no matching queued jobs")
+            return
+        time.sleep(delay)
+    print(f"Launching runner for {spec.repository}: matching queued job found")
     jit_config = spec.mint_jitconfig(token=token)
     job = Runner.Job.create(
         runner,

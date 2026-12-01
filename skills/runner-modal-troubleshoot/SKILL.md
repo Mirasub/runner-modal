@@ -35,7 +35,9 @@ is a hard cap for launcher-managed jobs only. Direct `Job.create` bypasses it;
 Webhook/launcher logs: `modal app logs <app-name>`. JIT / boot: Sandbox logs.
 Cancellation returns HTTP 204 without stopping a launcher or Sandbox; GitHub
 handles the assigned job. The launcher checks a bounded set of queued and
-in-progress repository runs for matching queued jobs before minting JIT. A runner
+in-progress repository runs for matching queued jobs before minting JIT. It
+retries empty demand within a 45-second window. Check `modal app logs` for
+`Skipping launch` (no matching jobs) or `Launching runner` (demand found). A runner
 that loses the assignment race can stay idle until its Sandbox timeout.
 JIT config is passed by stdin but visible in runner argv; infrastructure hard
 crashes can escape cleanup. GitHub jobs may queue up to 24 hours and are not
