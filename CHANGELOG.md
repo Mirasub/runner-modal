@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Include Ubuntu runtime libraries for headless `actions/setup-python` CPython builds in the Netspot job image.
+- Recheck empty launcher demand to tolerate GitHub listing lag, and log when the launcher proceeds or skips.
+
 - `Runner.create(job_image=...)` accepts a custom Job recipe and publishes it as `{name}-job` instead of building the default recipe.
 - Netspot Jobs use Ubuntu 24.04 with `jq` and a writable tool-cache location for `actions/setup-python`.
 

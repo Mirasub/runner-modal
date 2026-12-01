@@ -117,6 +117,10 @@ Launcher-managed jobs use the native Function queue with
 `Job.create`, and `has_capacity` is only soft reporting. Capacity does not
 produce HTTP 503. Before minting JIT, the launcher does a bounded scan for any
 matching queued job in the repository, including jobs in in-progress runs.
+On an empty result, it retries with 5, 10, and 20 second delays, starting no
+new checks after the 45-second retry window. See the launcher logs for the
+launch or skip decision. The Netspot Ubuntu image includes the runtime libraries
+for headless `actions/setup-python` CPython builds (including SQLite); Tk is not installed.
 Cancellation events return HTTP 204 without stopping launches or Sandboxes:
 GitHub handles cancellation of the assigned job. A runner can still lose the
 assignment race and sit idle until its Sandbox times out.

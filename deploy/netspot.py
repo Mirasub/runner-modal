@@ -49,6 +49,18 @@ job_image = Runner.install_actions_runner(
         "unzip",
         "zip",
         "jq",
+        # Runtime dependencies of setup-python's Ubuntu CPython extensions.
+        "libsqlite3-0",
+        "libffi8",
+        "libbz2-1.0",
+        "liblzma5",
+        "zlib1g",
+        "libreadline8t64",
+        "libncursesw6",
+        "libgdbm6t64",
+        "libgdbm-compat4t64",
+        "libuuid1",
+        "libexpat1",
     )
     .uv_pip_install(*JOB_DEPS)
     .add_local_python_source("runner_modal", copy=True)
