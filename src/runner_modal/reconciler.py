@@ -1,9 +1,7 @@
 """Recover dropped webhook launches from bounded GitHub demand snapshots."""
 
-import logging
 import os
 import time
-from collections.abc import Sequence
 
 import modal
 
@@ -19,8 +17,6 @@ from runner_modal.runner import Runner
 
 MIN_QUEUE_SECONDS = 90
 INTERVAL_MINUTES = 3
-OBSERVED_KEY = "reconcile-queued"
-log = logging.getLogger(__name__)
 
 
 def shortfall(
@@ -39,23 +35,16 @@ def shortfall(
     return max(0, missing if limit is None else min(missing, limit - outstanding))
 
 
-def aged_jobs(
-    queued: Sequence[int], previous: dict[int, float], now: float
-) -> tuple[dict[int, float], list[int]]:
-    observed = {job_id: previous.get(job_id, now) for job_id in queued}
-    return observed, [
-        job_id for job_id, first in observed.items() if now - first >= MIN_QUEUE_SECONDS
-    ]
-
-
 def reconcile() -> None:
     runner = Runner.from_name(os.environ["RUNNER_MODAL_NAME"])
     token = os.environ["GITHUB_TOKEN"]
     runner.hydrate()
-    if runner.meta_dict is None or runner.meta.app_name is None:
+    if runner.meta.app_name is None:
         raise LookupError(f"Runner {runner.name!r} is not deployed")
 
-    queued: dict[int, JobSpec] = {}
+    queued: set[int] = set()
+    aged: dict[int, JobSpec] = {}
+    cutoff = time.time() - MIN_QUEUE_SECONDS
     assigned: set[str] = set()
     for repo in runner.meta.repositories:
         pool = JobSpec(
@@ -75,7 +64,10 @@ def reconcile() -> None:
                 and not job.runner_name
                 and runner.admit_reason(job.labels, repo) is None
             ):
-                queued[job.id] = JobSpec(
+                queued.add(job.id)
+                if job.created_at is None or job.created_at.timestamp() > cutoff:
+                    continue
+                aged[job.id] = JobSpec(
                     repository=repo,
                     labels=list(dict.fromkeys([*job.labels, *pool.labels])),
                     runner_name=f"job-{job.id}",
@@ -84,10 +76,6 @@ def reconcile() -> None:
                     queued_job_id=job.id,
                 )
 
-    observed, aged = aged_jobs(
-        list(queued), runner.meta_dict.get(OBSERVED_KEY, {}), time.time()
-    )
-    runner.meta_dict[OBSERVED_KEY] = observed
     launcher = modal.Function.from_name(
         runner.meta.app_name,
         LAUNCH_FUNCTION,
@@ -114,22 +102,18 @@ def reconcile() -> None:
     )
     launched = 0
     try:
-        for job_id in aged:
+        for spec in aged.values():
             if launched >= budget:
                 break
-            spec = queued[job_id]
             if spec.runner_name in names:
                 continue
             launcher.spawn(spec)
             launched += 1
     finally:
-        log.info(
-            "reconcile runner=%s queued=%d aged=%d covered=%d launched=%d",
-            runner.name,
-            len(queued),
-            len(aged),
-            max(
-                0, stats.backlog + max(stats.num_running_inputs, len(sandboxes)) - busy
-            ),
-            launched,
+        covered = max(
+            0, stats.backlog + max(stats.num_running_inputs, len(sandboxes)) - busy
+        )
+        print(
+            f"reconcile runner={runner.name} queued={len(queued)} aged={len(aged)} "
+            f"covered={covered} launched={launched}"
         )

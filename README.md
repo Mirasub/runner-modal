@@ -130,15 +130,17 @@ infrastructure hard crash can escape cleanup. GitHub may queue a job for up to
 24 hours; GitHub does not automatically redeliver it afterward.
 
 `Runner.create` registers a reconciler every three minutes. It looks for admitted
-jobs still queued without a runner at least 90 seconds after first observation,
-so a newly visible job generally needs two scans. It estimates spare coverage as
+jobs still queued without a runner at least 90 seconds after GitHub's job
+`created_at`. Jobs without that timestamp are not recovered. It estimates spare coverage as
 launcher backlog plus the larger of running inputs and live pool Sandboxes,
 less Sandboxes assigned to matching jobs. It defers when all configured slots
 are accounted for, and spawns only the estimated shortfall through `launch`.
 These are bounded GitHub scans and separate Modal snapshots, not a reservation.
 A webhook can race to submit another call, but the unique live Sandbox name
 prevents two live Sandboxes for the same trigger. Reconcile attempts recheck the
-specific job before minting JIT. Each scan logs `queued`, `aged`, `covered` and
+specific job before minting JIT. Only the launcher mints JIT. It checks the
+Sandbox name first, but a concurrent create can still leave an unused GitHub
+JIT registration; the losing call does not delete runners by name. Each scan logs `queued`, `aged`, `covered` and
 `launched`. See the [isolated live check](skills/runner-modal-troubleshoot/SKILL.md#isolated-reconciler-live-check).
 
 The first consumer, Mirasub (`Netspot_Services`), uses defaults

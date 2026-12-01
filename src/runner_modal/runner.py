@@ -902,6 +902,7 @@ def launch(spec: JobSpec) -> None:
     except modal.exception.NotFoundError:
         pass
     else:
+        print(f"Skipping launch for {spec.runner_name}: live Sandbox already exists")
         return
     print(f"Launching runner for {spec.repository}: matching queued job found")
     jit_config = spec.mint_jitconfig(token=token)
@@ -916,7 +917,9 @@ def launch(spec: JobSpec) -> None:
             jit_config=jit_config,
         )
     except modal.exception.AlreadyExistsError:
-        # A competing trigger created the uniquely named Sandbox first.
+        # The unused JIT registration cannot be removed by name: the winner
+        # uses the same name. Keep the preflight check to minimize this race.
+        print(f"Skipping launch for {spec.runner_name}: lost Sandbox creation race")
         return
     finished = False
     try:

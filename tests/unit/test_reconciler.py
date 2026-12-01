@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from runner_modal.entrypoint import JobSpec, WorkflowJob
-from runner_modal.reconciler import OBSERVED_KEY, aged_jobs, reconcile, shortfall
+from runner_modal.reconciler import reconcile, shortfall
 from runner_modal.runner import Runner
 
 
@@ -21,15 +21,9 @@ def test_shortfall(aged, backlog, running, sandboxes, busy, expected):
     assert shortfall(aged, backlog, running, sandboxes, busy, limit=2) == expected
 
 
-def test_only_continuously_observed_jobs_age_into_recovery():
-    observed, aged = aged_jobs([1, 2], {1: 100.0, 3: 20.0}, 189.0)
-    assert aged == []
-    assert observed == {1: 100.0, 2: 189.0}
-    _, aged = aged_jobs([1, 2, 3], observed, 190.0)
-    assert aged == [1]
-
-
-def test_pass_submits_only_aged_unassigned_jobs_not_already_covered(monkeypatch):
+def test_pass_submits_only_aged_unassigned_jobs_not_already_covered(
+    monkeypatch, capsys
+):
     monkeypatch.setenv("RUNNER_MODAL_NAME", "pool")
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     runner = MagicMock()
@@ -39,13 +33,18 @@ def test_pass_submits_only_aged_unassigned_jobs_not_already_covered(monkeypatch)
     runner.meta.max_concurrent = 2
     runner.meta.github_enterprise_domain = None
     runner.meta.runner_group_id = 1
-    runner.meta_dict = {OBSERVED_KEY: {1: 1.0, 2: 1.0, 3: 1.0}}
     runner.admit_reason.return_value = None
     jobs = [
-        WorkflowJob(id=1, labels=["pool"], status="queued"),
-        WorkflowJob(id=2, labels=["pool"], status="queued"),
+        WorkflowJob(
+            id=1, created_at="1970-01-01T00:00:01Z", labels=["pool"], status="queued"
+        ),
+        WorkflowJob(
+            id=2, created_at="1970-01-01T00:00:10Z", labels=["pool"], status="queued"
+        ),
         WorkflowJob(id=3, labels=["pool"], status="queued", runner_id=4),
-        WorkflowJob(id=4, labels=["pool"], status="queued"),
+        WorkflowJob(
+            id=4, created_at="1970-01-01T00:00:11Z", labels=["pool"], status="queued"
+        ),
     ]
     sandbox = MagicMock()
     sandbox.get_tags.return_value = {"github-runner": "job-1"}
@@ -63,3 +62,4 @@ def test_pass_submits_only_aged_unassigned_jobs_not_already_covered(monkeypatch)
         reconcile()
     function.spawn.assert_called_once()
     assert function.spawn.call_args.args[0].queued_job_id == 2
+    assert "queued=3 aged=2 covered=1 launched=1" in capsys.readouterr().out

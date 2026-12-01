@@ -81,9 +81,9 @@ reclaimed after an ambiguous submission, to avoid launching it twice.
 3. Leave the test webhook unconfigured; dispatch with
    `gh workflow run proof.yml -R OWNER/REPO -f 'jobs=[1]'`. This drops the
    delivery without changing the App or adding a product hook. Watch
-   `modal app logs APP --env TEST_ENV`: the first scan observing the job should
-   report `queued=1 aged=0 launched=0`; the next scan (one interval later)
-   should report `aged=1 launched=1`. Verify the GitHub job then completes.
+   `modal app logs APP --env TEST_ENV`: the first scan seeing the job at least
+   90 seconds after its GitHub `created_at` should report `aged=1 launched=1`.
+   Verify the GitHub job then completes.
 4. Configure a JSON `workflow_job` webhook for the test App URL and test secret.
    After the first run and its launcher finish, dispatch with
    `gh workflow run proof.yml -R OWNER/REPO -f 'jobs=[1,2,3,4,5,6,7,8,9,10,11,12,13]'`.

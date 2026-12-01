@@ -15,7 +15,7 @@ import time
 from collections.abc import Iterator
 
 import httpx
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 from tenacity import (
     retry,
     retry_if_exception,
@@ -56,6 +56,7 @@ class WorkflowJob(BaseModel):
     status: str
     labels: list[str]
     id: int | None = None
+    created_at: AwareDatetime | None = None
     runner_id: int | None = None
     runner_name: str | None = None
 
