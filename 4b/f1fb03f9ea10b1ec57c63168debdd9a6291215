@@ -1,0 +1,29 @@
+skills/runner-modal-troubleshoot/SKILL.md
+  s_569f2d341cf397::t_e10a30f5afac64 84-86
+README.md
+  s_569f2d341cf397::t_f2d1b58f90724f 133-134,141-143
+src/runner_modal/runner.py
+  s_569f2d341cf397::t_a0d43f75e3cb3b 905,920-922
+src/runner_modal/entrypoint.py
+  s_569f2d341cf397::t_b565acb2521574 18,59
+src/runner_modal/reconciler.py
+  s_569f2d341cf397::t_5cf6dc6c509e7a 42,45-47,67-70,105,113-118
+tests/unit/test_reconciler.py
+  s_569f2d341cf397::t_ab6e5653d19fe7 6,24-26,38-43,45-47,65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4bf1fb03f9ea10b1ec57c63168debdd9a6291215",
+  "prompts": {},
+  "sessions": {
+    "s_569f2d341cf397": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22f66-caf2-7442-aa34-082e94dbf7ee",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
