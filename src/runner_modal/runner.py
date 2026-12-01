@@ -25,6 +25,7 @@ from runner_modal.meta import (
     LAUNCH_FUNCTION,
     META_KEY,
     POOL_TAG,
+    RUNNER_NAME_TAG,
     WEBHOOK_FUNCTION,
     RunnerInfo,
     RunnerMeta,
@@ -658,6 +659,17 @@ class Runner:
             retries=0,
             timeout=JOB_TIMEOUT_SECONDS + LAUNCH_MARGIN_SECONDS,
         )(launch)
+        from runner_modal.reconciler import INTERVAL_MINUTES, reconcile
+
+        app.function(
+            image=control_image,
+            name="reconcile",
+            schedule=modal.Period(minutes=INTERVAL_MINUTES),
+            secrets=[github_secret],
+            env={"RUNNER_MODAL_NAME": name},
+            max_containers=1,
+            retries=0,
+        )(reconcile)
         return runner
 
     @classmethod
@@ -877,16 +889,35 @@ def launch(spec: JobSpec) -> None:
             print(f"Skipping launch for {spec.repository}: no matching queued jobs")
             return
         time.sleep(delay)
+    app = runner.job_app()
+    if not runner.meta.app_name:
+        raise LookupError(f"Runner {runner.name!r} is not deployed")
+    try:
+        Runner.Job.from_name(
+            runner.meta.app_name,
+            spec.runner_name,
+            environment_name=runner.environment_name,
+            client=runner.client,
+        )
+    except modal.exception.NotFoundError:
+        pass
+    else:
+        return
     print(f"Launching runner for {spec.repository}: matching queued job found")
     jit_config = spec.mint_jitconfig(token=token)
-    job = Runner.Job.create(
-        runner,
-        app=runner.job_app(),
-        repository=spec.repository,
-        labels=spec.labels,
-        name=spec.runner_name,
-        jit_config=jit_config,
-    )
+    try:
+        job = Runner.Job.create(
+            runner,
+            app=app,
+            repository=spec.repository,
+            labels=spec.labels,
+            name=spec.runner_name,
+            tags={RUNNER_NAME_TAG: spec.runner_name},
+            jit_config=jit_config,
+        )
+    except modal.exception.AlreadyExistsError:
+        # A competing trigger created the uniquely named Sandbox first.
+        return
     finished = False
     try:
         job.wait()

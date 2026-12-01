@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover missed launches with a three-minute reconciler for aged, unassigned queued jobs; it submits through the existing launcher cap.
+
 - Include Ubuntu runtime libraries for headless `actions/setup-python` CPython builds in the Netspot job image.
 - Recheck empty launcher demand to tolerate GitHub listing lag, and log when the launcher proceeds or skips.
 

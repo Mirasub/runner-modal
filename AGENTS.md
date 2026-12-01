@@ -28,7 +28,7 @@ Concise always-on rules for this repo. Prefer Modal SDK shapes, idiomatic Python
 - Public primitives take kwargs / `modal.Secret` handles. No ambient `os.environ.get` for credentials or product config on `Runner` / `Job` / `WebhookApp`.
 - Clients and scripts may use env / Modal CLI tokens. Optional `client=` like Modal entities.
 - In-container entrypoints (`webhook()` ASGI entry, `python -m runner_modal.entrypoint`) may read only values **mounted** via `secrets=` / `env=` at create time; KeyError if missing.
-- Fork secret split: `webhook_secret` (`WEBHOOK_SECRET`, webhook Function only) and launcher-only `GITHUB_TOKEN` secret. Never mount either secret in workflow Sandboxes.
+- Fork secret split: `webhook_secret` (`WEBHOOK_SECRET`, webhook Function only) and `GITHUB_TOKEN` (launcher and reconciler Functions only). Never mount either secret in workflow Sandboxes.
 
 ## Python construction & style
 
@@ -92,8 +92,9 @@ Concise always-on rules for this repo. Prefer Modal SDK shapes, idiomatic Python
 This fork uses a webhook-to-launcher flow. The webhook Function mounts only
 `WEBHOOK_SECRET`; it verifies HMAC, applies repository/label admission, claims
 the delivery, and spawns a launcher Function call. It returns HTTP 202 with the
-FunctionCall ID. The launcher alone mounts `GITHUB_TOKEN` (PAT permissions:
-Administration read/write and Actions read), mints JIT config, then passes it
+FunctionCall ID. The launcher and reconciler mount `GITHUB_TOKEN` (PAT
+permissions: Administration read/write and Actions read). The launcher alone
+mints JIT config, then passes it
 to `Job.create(jit_config=...)` over Sandbox stdin. Direct `Job.create` takes a
 single-use JIT config and no GitHub token.
 

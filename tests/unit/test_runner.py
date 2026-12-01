@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, call, patch
 
 import httpx
+import modal
 import pytest
 
 import runner_modal
@@ -254,7 +255,9 @@ def test_runner_create_publishes_job_image_and_separates_function_secrets(
             registration.kwargs["name"]: registration.kwargs
             for registration in register.call_args_list
         }
-        assert functions.keys() == {"webhook", "launch"}
+        assert functions.keys() == {"webhook", "launch", "reconcile"}
+        assert functions["reconcile"]["secrets"] == [github]
+        assert isinstance(functions["reconcile"]["schedule"], modal.Period)
         assert functions["webhook"]["secrets"] == [webhook]
         assert "gpu" not in functions["webhook"]
         assert "cpu" not in functions["webhook"]
@@ -305,6 +308,9 @@ def test_launch_checks_pool_demand_even_when_triggering_job_completed(
                 ),
             ),
         ),
+        patch.object(
+            Runner.Job, "from_name", side_effect=modal.exception.NotFoundError
+        ),
         patch.object(JobSpec, "mint_jitconfig", return_value="jit") as mint,
         patch.object(Runner.Job, "create", return_value=job) as create,
     ):
@@ -318,6 +324,32 @@ def test_launch_checks_pool_demand_even_when_triggering_job_completed(
         else:
             launch(spec)
             assert sleep.call_count == 3
+            mint.assert_not_called()
+            create.assert_not_called()
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_launch_does_not_create_duplicate_named_sandbox(monkeypatch, race):
+    from runner_modal.runner import launch
+
+    monkeypatch.setenv("RUNNER_MODAL_NAME", "pool")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    spec = JobSpec(repository=REPO, labels=POOL, runner_name="job-123")
+    with (
+        patch.object(Runner, "from_name"),
+        patch.object(JobSpec, "has_queued_job", return_value=True),
+        patch.object(JobSpec, "mint_jitconfig", return_value="jit") as mint,
+        patch.object(Runner.Job, "from_name") as lookup,
+        patch.object(
+            Runner.Job, "create", side_effect=modal.exception.AlreadyExistsError
+        ) as create,
+    ):
+        if race:
+            lookup.side_effect = modal.exception.NotFoundError
+        launch(spec)
+        if race:
+            assert create.call_args.kwargs["name"] == "job-123"
+        else:
             mint.assert_not_called()
             create.assert_not_called()
 

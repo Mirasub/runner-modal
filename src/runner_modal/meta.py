@@ -8,6 +8,7 @@ META_KEY = "runner"
 KIND_TAG = "runner_modal"
 JOB_KIND = "runner"
 POOL_TAG = "runner_pool"
+RUNNER_NAME_TAG = "github-runner"
 DEFAULT_RUNNER_VERSION = "2.338.2"
 # Upstream actions-runner-linux-x64 tarball digest for DEFAULT_RUNNER_VERSION.
 DEFAULT_RUNNER_SHA256 = (
