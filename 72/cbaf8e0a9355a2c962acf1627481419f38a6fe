@@ -1,0 +1,27 @@
+CHANGELOG.md
+  s_1fd8418e63275a::t_f8f7a78780b2e7 5-7
+skills/runner-modal-troubleshoot/SKILL.md
+  s_1fd8418e63275a::t_a31cff8159e8da 38-40
+src/runner_modal/runner.py
+  s_1fd8418e63275a::t_a8c3754dbada92 871-880
+tests/unit/test_runner.py
+  s_1fd8418e63275a::t_d6d872387d56da 284,287,292,317,320
+README.md
+  s_1fd8418e63275a::t_11a6f06d323407 120-123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "72cbaf8e0a9355a2c962acf1627481419f38a6fe",
+  "prompts": {},
+  "sessions": {
+    "s_1fd8418e63275a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a22ef7-84cd-70a3-bd6f-9823386d0dd5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
