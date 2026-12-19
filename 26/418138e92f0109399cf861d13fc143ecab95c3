@@ -1,0 +1,22 @@
+deploy/netspot.py
+  s_c1d99896cdf56e::t_de77f7b2bf5561 49,67-75,78-82,85-90,93-95,98-103
+  s_c1d99896cdf56e::t_8bd49bc84a14c7 76-77,83-84,91-92,96-97
+README.md
+  s_c1d99896cdf56e::t_aca3d92cc68b7e 150-153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "26418138e92f0109399cf861d13fc143ecab95c3",
+  "prompts": {},
+  "sessions": {
+    "s_c1d99896cdf56e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a28c1a-270e-779f-a073-ebd27c171ccc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
