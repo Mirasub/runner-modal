@@ -147,7 +147,10 @@ The first consumer, Mirasub (`Netspot_Services`), uses defaults
 `max_concurrent=2`, `cpu=2`, `memory=4096`, CPU only. See [SECURITY.md](SECURITY.md).
 
 Netspot uses an Ubuntu 24.04 Job image for `actions/setup-python` and includes
-`jq`. To customize a pool's Job image, pass `Runner.create(job_image=...)`;
+`jq`, Node.js 22.24.0 (with npm), GitHub CLI 2.108.0, uv 0.14.0, and
+pi 1.6.0 on the default PATH. Workflow setup actions can still select their
+own tool versions. To customize a pool's Job image, pass
+`Runner.create(job_image=...)`;
 Runner publishes the recipe as `{name}-job`. This is separate from `image=`,
 which sets the webhook Function image. The Job recipe must install `JOB_DEPS`,
 bake in the `runner_modal` source, set `RUNNER_ALLOW_RUNASROOT=1`, and install

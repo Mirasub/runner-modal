@@ -46,6 +46,7 @@ job_image = Runner.install_actions_runner(
         "libssl3t64",
         "liblttng-ust1t64",
         "tar",
+        "xz-utils",
         "unzip",
         "zip",
         "jq",
@@ -63,6 +64,43 @@ job_image = Runner.install_actions_runner(
         "libexpat1",
     )
     .uv_pip_install(*JOB_DEPS)
+    .run_commands(
+        """set -eu
+        workdir=$(mktemp -d)
+        trap 'rm -rf "$workdir"' EXIT
+        cd "$workdir"
+
+        # https://nodejs.org/dist/v22.24.0/SHASUMS256.txt
+        node=node-v22.24.0-linux-x64
+        curl -fsSLO "https://nodejs.org/dist/v22.24.0/$node.tar.xz"
+        checksum=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+        echo "$checksum  $node.tar.xz" | sha256sum -c -
+        tar --no-same-owner -xJf "$node.tar.xz" --strip-components=1 -C /usr/local
+
+        # https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_checksums.txt
+        gh=gh_2.108.0_linux_amd64
+        curl -fsSLO "https://github.com/cli/cli/releases/download/v2.108.0/$gh.tar.gz"
+        checksum=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+        echo "$checksum  $gh.tar.gz" | sha256sum -c -
+        tar --no-same-owner -xzf "$gh.tar.gz" "$gh/bin/gh"
+        install -m 0755 "$gh/bin/gh" /usr/local/bin/gh
+
+        # https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz.sha256
+        uv=uv-x86_64-unknown-linux-gnu
+        curl -fsSLO "https://github.com/astral-sh/uv/releases/download/0.14.0/$uv.tar.gz"
+        checksum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+        echo "$checksum  $uv.tar.gz" | sha256sum -c -
+        tar --no-same-owner -xzf "$uv.tar.gz" "$uv/uv"
+        install -m 0755 "$uv/uv" /usr/local/bin/uv
+
+        pi_package=@earendil-works/pi-coding-agent@1.6.0
+        npm install -g --ignore-scripts --prefix /usr/local "$pi_package"
+        node --version
+        gh --version
+        uv --version
+        pi --version
+        """
+    )
     .add_local_python_source("runner_modal", copy=True)
 )
 
