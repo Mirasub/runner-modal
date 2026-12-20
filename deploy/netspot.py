@@ -65,7 +65,10 @@ job_image = Runner.install_actions_runner(
     )
     .uv_pip_install(*JOB_DEPS)
     .run_commands(
-        """set -eu
+        # Modal writes each command as one Dockerfile RUN instruction.
+        " && ".join(
+            line.strip()
+            for line in """set -eu
         workdir=$(mktemp -d)
         trap 'rm -rf "$workdir"' EXIT
         cd "$workdir"
@@ -99,7 +102,9 @@ job_image = Runner.install_actions_runner(
         gh --version
         uv --version
         pi --version
-        """
+        """.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
     )
     .add_local_python_source("runner_modal", copy=True)
 )
